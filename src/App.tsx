@@ -1,0 +1,774 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Disc3,
+  Headphones,
+  Link2,
+  ListMusic,
+  LogOut,
+  MessageSquare,
+  Music2,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Search,
+  Send,
+  SkipForward,
+  Sparkles,
+  Trash2,
+  Users,
+  Volume2,
+  Wrench,
+} from 'lucide-react';
+import { AudioFixModal } from './components/AudioFixModal';
+import { LiveAudioBridge } from './components/LiveAudioBridge';
+import { YouTubeSyncPlayer } from './components/YouTubeSyncPlayer';
+import { useSyncPeer } from './hooks/useSyncPeer';
+import type { ChatMessage, PlaybackState, SyncMessage, Track } from './types';
+
+function generateRoomCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}
+
+const INITIAL_PLAYBACK: PlaybackState = {
+  currentTrack: null,
+  isPlaying: false,
+  currentTime: 0,
+  updatedAt: Date.now(),
+};
+
+export function App() {
+  const [displayName, setDisplayName] = useState(() => localStorage.getItem('syncwave_name') || '');
+  const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [isHost, setIsHost] = useState(false);
+  const [joinInput, setJoinInput] = useState('');
+
+  const [mode, setMode] = useState<'sync' | 'bridge'>('sync');
+  const [playback, setPlayback] = useState<PlaybackState>(INITIAL_PLAYBACK);
+  const [queue, setQueue] = useState<Track[]>([]);
+  const [volume, setVolume] = useState(85);
+  const [bridgeBoost, setBridgeBoost] = useState(120);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [searchResults, setSearchResults] = useState<Track[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [fixModalOpen, setFixModalOpen] = useState(false);
+
+  const playbackRef = useRef(playback);
+  const queueRef = useRef(queue);
+  playbackRef.current = playback;
+  queueRef.current = queue;
+
+  // Auto-read ?room= from URL on load
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const roomParam = params.get('room');
+    if (roomParam) {
+      setJoinInput(roomParam.toUpperCase());
+    }
+  }, []);
+
+  useEffect(() => {
+    if (displayName) localStorage.setItem('syncwave_name', displayName);
+  }, [displayName]);
+
+  const appendSystemMsg = useCallback((text: string) => {
+    setMessages((prev) => [
+      ...prev.slice(-80),
+      { id: crypto.randomUUID(), sender: 'System', text, timestamp: Date.now(), type: 'system' },
+    ]);
+  }, []);
+
+  const handlePeerMessage = useCallback(
+    (msg: SyncMessage) => {
+      switch (msg.type) {
+        case 'SYNC_STATE':
+          setPlayback(msg.playback);
+          setQueue(msg.queue);
+          break;
+        case 'PLAY':
+          setPlayback((prev) => ({
+            ...prev,
+            isPlaying: true,
+            currentTime: msg.currentTime,
+            updatedAt: msg.updatedAt,
+          }));
+          break;
+        case 'PAUSE':
+          setPlayback((prev) => ({
+            ...prev,
+            isPlaying: false,
+            currentTime: msg.currentTime,
+            updatedAt: msg.updatedAt,
+          }));
+          break;
+        case 'SEEK':
+          setPlayback((prev) => ({
+            ...prev,
+            currentTime: msg.currentTime,
+            updatedAt: msg.updatedAt,
+          }));
+          break;
+        case 'SET_TRACK':
+          setPlayback({
+            currentTrack: msg.track,
+            isPlaying: true,
+            currentTime: 0,
+            updatedAt: msg.updatedAt,
+          });
+          break;
+        case 'QUEUE_UPDATE':
+          setQueue(msg.queue);
+          break;
+        case 'CHAT':
+          setMessages((prev) => [...prev.slice(-80), msg.message]);
+          break;
+        case 'STREAM_STATUS':
+          appendSystemMsg(msg.active ? `Live audio stream started (${msg.label || 'Audio'})` : 'Live audio stream ended');
+          break;
+      }
+    },
+    [appendSystemMsg]
+  );
+
+  const sendStateRef = useRef<(msg: SyncMessage) => void>(() => {});
+
+  const handlePeerConnected = useCallback(() => {
+    appendSystemMsg('Friend connected via P2P!');
+    if (isHost) {
+      sendStateRef.current({
+        type: 'SYNC_STATE',
+        playback: playbackRef.current,
+        queue: queueRef.current,
+      });
+    }
+  }, [appendSystemMsg, isHost]);
+
+  const {
+    status,
+    errorMsg,
+    latencyMs,
+    peerCount,
+    remoteAudioStream,
+    isBroadcastingAudio,
+    sendMessage,
+    startAudioStream,
+    stopAudioStream,
+  } = useSyncPeer({
+    roomCode,
+    isHost,
+    onMessage: handlePeerMessage,
+    onPeerConnected: handlePeerConnected,
+  });
+
+  sendStateRef.current = sendMessage;
+
+  const createRoom = () => {
+    const code = generateRoomCode();
+    setIsHost(true);
+    setRoomCode(code);
+    setMessages([]);
+    appendSystemMsg(`Room ${code} created. Share the invite link with your friend!`);
+  };
+
+  const joinRoom = () => {
+    const clean = joinInput.trim().toUpperCase();
+    if (!clean) return;
+    setIsHost(false);
+    setRoomCode(clean);
+    setMessages([]);
+    appendSystemMsg(`Joining room ${clean}...`);
+  };
+
+  const leaveRoom = () => {
+    stopAudioStream();
+    setRoomCode(null);
+    setPlayback(INITIAL_PLAYBACK);
+    setQueue([]);
+    setMessages([]);
+  };
+
+  const copyInviteLink = () => {
+    if (!roomCode) return;
+    const url = `${window.location.origin}/?room=${roomCode}`;
+    navigator.clipboard.writeText(url);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const playTrackNow = (track: Track) => {
+    const now = Date.now();
+    const tagged = { ...track, addedBy: displayName || (isHost ? 'Host' : 'Friend') };
+    setPlayback({
+      currentTrack: tagged,
+      isPlaying: true,
+      currentTime: 0,
+      updatedAt: now,
+    });
+    sendMessage({ type: 'SET_TRACK', track: tagged, updatedAt: now });
+  };
+
+  const addToQueue = (track: Track) => {
+    const tagged = { ...track, id: crypto.randomUUID(), addedBy: displayName || (isHost ? 'Host' : 'Friend') };
+    const nextQueue = [...queue, tagged];
+    setQueue(nextQueue);
+    sendMessage({ type: 'QUEUE_UPDATE', queue: nextQueue });
+
+    if (!playback.currentTrack) {
+      playTrackNow(tagged);
+    }
+  };
+
+  const removeFromQueue = (id: string) => {
+    const nextQueue = queue.filter((t) => t.id !== id);
+    setQueue(nextQueue);
+    sendMessage({ type: 'QUEUE_UPDATE', queue: nextQueue });
+  };
+
+  const playNextInQueue = () => {
+    if (queue.length === 0) return;
+    const [next, ...rest] = queue;
+    setQueue(rest);
+    sendMessage({ type: 'QUEUE_UPDATE', queue: rest });
+    playTrackNow(next);
+  };
+
+  const handleLocalPlay = (currentTime: number) => {
+    const now = Date.now();
+    setPlayback((prev) => ({ ...prev, isPlaying: true, currentTime, updatedAt: now }));
+    sendMessage({ type: 'PLAY', currentTime, updatedAt: now });
+  };
+
+  const handleLocalPause = (currentTime: number) => {
+    const now = Date.now();
+    setPlayback((prev) => ({ ...prev, isPlaying: false, currentTime, updatedAt: now }));
+    sendMessage({ type: 'PAUSE', currentTime, updatedAt: now });
+  };
+
+  const handleForceResync = () => {
+    sendMessage({
+      type: 'SYNC_STATE',
+      playback: playbackRef.current,
+      queue: queueRef.current,
+    });
+    appendSystemMsg('Synced playback state with friend.');
+  };
+
+  const handleSearchOrPaste = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchQuery.trim();
+    if (!q) return;
+
+    setSearching(true);
+    setSearchError(null);
+    setSearchResults([]);
+
+    try {
+      const isSpotify = q.includes('open.spotify.com/');
+      const endpoint = isSpotify
+        ? `/api/spotify-resolve?url=${encodeURIComponent(q)}`
+        : `/api/yt-search?q=${encodeURIComponent(q)}`;
+
+      const resp = await fetch(endpoint);
+      const data = (await resp.json()) as { results?: Array<Omit<Track, 'id'>>; error?: string };
+
+      if (!resp.ok || !data.results) {
+        throw new Error(data.error || 'Could not resolve tracks');
+      }
+
+      const mapped: Track[] = data.results.map((item) => ({
+        ...item,
+        id: crypto.randomUUID(),
+      }));
+
+      setSearchResults(mapped);
+      if (isSpotify && mapped.length > 1) {
+        // Automatically queue Spotify playlists/albums for convenience
+        const nextQueue = [...queue, ...mapped.slice(1)];
+        setQueue(nextQueue);
+        sendMessage({ type: 'QUEUE_UPDATE', queue: nextQueue });
+        playTrackNow(mapped[0]);
+        appendSystemMsg(`Loaded ${mapped.length} tracks from Spotify!`);
+      }
+    } catch (err) {
+      setSearchError(err instanceof Error ? err.message : 'Search failed');
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const sendChat = (text: string, type: 'chat' | 'reaction' = 'chat') => {
+    const clean = text.trim();
+    if (!clean) return;
+    const msg: ChatMessage = {
+      id: crypto.randomUUID(),
+      sender: displayName || (isHost ? 'Host' : 'Friend'),
+      text: clean,
+      timestamp: Date.now(),
+      type,
+    };
+    setMessages((prev) => [...prev.slice(-80), msg]);
+    sendMessage({ type: 'CHAT', message: msg });
+    if (type === 'chat') setChatInput('');
+  };
+
+  // ---------------- LOBBY VIEW ----------------
+  if (!roomCode) {
+    return (
+      <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center p-4 relative overflow-hidden">
+        <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 h-96 w-[42rem] rounded-full bg-violet-600/15 blur-3xl" />
+
+        <div className="relative w-full max-w-md rounded-3xl border border-zinc-800/90 bg-zinc-900/80 p-7 shadow-2xl backdrop-blur-xl space-y-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-violet-600 text-white shadow-lg shadow-violet-600/30">
+              <Disc3 className="h-6 w-6" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold tracking-tight text-white">SyncWave</h1>
+              <p className="text-xs text-zinc-400">Listen together without Google Meet killing your audio</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
+              Zero Screen Share Needed
+            </span>
+            <span className="rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-1 text-violet-300">
+              YouTube + Spotify Links
+            </span>
+            <span className="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-300">
+              P2P Low-Latency
+            </span>
+          </div>
+
+          <div className="space-y-3">
+            <label className="block text-xs font-medium text-zinc-400">Your Name</label>
+            <input
+              type="text"
+              placeholder="e.g., Alex"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-violet-500"
+            />
+          </div>
+
+          <button
+            onClick={createRoom}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-600/25 transition hover:bg-violet-500"
+          >
+            <Sparkles className="h-4 w-4" />
+            Create Listening Room
+          </button>
+
+          <div className="relative flex items-center py-1">
+            <div className="flex-grow border-t border-zinc-800" />
+            <span className="mx-3 text-[11px] uppercase tracking-wider text-zinc-500">or join friend</span>
+            <div className="flex-grow border-t border-zinc-800" />
+          </div>
+
+          <div className="flex gap-2">
+            <input
+              type="text"
+              placeholder="Room Code (e.g. A7K9P2)"
+              value={joinInput}
+              onChange={(e) => setJoinInput(e.target.value.toUpperCase())}
+              className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm uppercase tracking-wider text-zinc-100 outline-none focus:border-violet-500"
+            />
+            <button
+              onClick={joinRoom}
+              disabled={!joinInput.trim()}
+              className="rounded-xl border border-zinc-700 bg-zinc-800 px-5 py-2.5 text-sm font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
+            >
+              Join
+            </button>
+          </div>
+
+          <button
+            onClick={() => setFixModalOpen(true)}
+            className="flex w-full items-center justify-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-200 pt-1"
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            Why does Google Meet lower my music volume? (Fix Guide)
+          </button>
+        </div>
+
+        <AudioFixModal open={fixModalOpen} onClose={() => setFixModalOpen(false)} />
+      </div>
+    );
+  }
+
+  // ---------------- ROOM VIEW ----------------
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/85 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-600 text-white">
+              <Disc3 className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="font-bold tracking-tight">SyncWave</span>
+                <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-xs text-violet-300">
+                  {roomCode}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                <span
+                  className={`inline-block h-2 w-2 rounded-full ${
+                    status === 'connected'
+                      ? 'bg-emerald-400'
+                      : status === 'error'
+                      ? 'bg-rose-400'
+                      : 'bg-amber-400 animate-pulse'
+                  }`}
+                />
+                <span>
+                  {status === 'connected'
+                    ? `P2P Connected (${peerCount + 1} in room${latencyMs ? ` · ${latencyMs}ms` : ''})`
+                    : status === 'waiting'
+                    ? 'Waiting for friend to join...'
+                    : errorMsg || 'Connecting...'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={copyInviteLink}
+              className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? 'Copied Link!' : 'Invite Friend'}
+            </button>
+
+            <button
+              onClick={() => setFixModalOpen(true)}
+              className="flex items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+            >
+              <Wrench className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Fix Meet Audio</span>
+            </button>
+
+            <button
+              onClick={leaveRoom}
+              className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Leave</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-6 p-4 lg:grid-cols-12">
+        {/* Left Stage (8 cols) */}
+        <div className="space-y-5 lg:col-span-8">
+          {/* Mode Switcher */}
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-1.5">
+            <button
+              onClick={() => setMode('sync')}
+              className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-2 text-xs font-semibold transition ${
+                mode === 'sync' ? 'bg-violet-600 text-white shadow' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Music2 className="h-4 w-4" />
+              YouTube &amp; Spotify Sync (Zero Screen Share)
+            </button>
+            <button
+              onClick={() => setMode('bridge')}
+              className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-2 text-xs font-semibold transition ${
+                mode === 'bridge' ? 'bg-violet-600 text-white shadow' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Radio className="h-4 w-4" />
+              Live Audio Bridge (48kHz Stream)
+            </button>
+          </div>
+
+          {mode === 'sync' ? (
+            <>
+              <YouTubeSyncPlayer
+                playback={playback}
+                volume={volume}
+                onLocalPlay={handleLocalPlay}
+                onLocalPause={handleLocalPause}
+                onTrackEnded={playNextInQueue}
+              />
+
+              {/* Playback & Volume Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/70 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-semibold text-zinc-100">
+                    {playback.currentTrack ? playback.currentTrack.title : 'Ready to play'}
+                  </p>
+                  <p className="truncate text-xs text-zinc-400">
+                    {playback.currentTrack
+                      ? `${playback.currentTrack.author} · ${
+                          playback.currentTrack.source === 'spotify' ? 'Matched from Spotify' : 'YouTube'
+                        }`
+                      : 'Search a song or paste a YouTube / Spotify URL'}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2">
+                    <Volume2 className="h-4 w-4 text-zinc-400" />
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={volume}
+                      onChange={(e) => setVolume(Number(e.target.value))}
+                      className="w-24 accent-violet-500"
+                    />
+                  </div>
+
+                  <button
+                    onClick={handleForceResync}
+                    title="Force re-sync with friend"
+                    className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Sync
+                  </button>
+
+                  <button
+                    onClick={playNextInQueue}
+                    disabled={queue.length === 0}
+                    className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-40"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                    Next
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-4">
+              <LiveAudioBridge
+                remoteAudioStream={remoteAudioStream}
+                isBroadcastingAudio={isBroadcastingAudio}
+                volumeBoost={bridgeBoost}
+                onStartStream={startAudioStream}
+                onStopStream={stopAudioStream}
+              />
+              <div className="flex items-center justify-between rounded-2xl border border-zinc-800 bg-zinc-900/70 px-4 py-3">
+                <span className="flex items-center gap-2 text-xs font-medium text-zinc-300">
+                  <Headphones className="h-4 w-4 text-violet-400" />
+                  Listener Volume Boost (0% – 200%)
+                </span>
+                <div className="flex items-center gap-3">
+                  <input
+                    type="range"
+                    min={0}
+                    max={200}
+                    value={bridgeBoost}
+                    onChange={(e) => setBridgeBoost(Number(e.target.value))}
+                    className="w-36 accent-violet-500"
+                  />
+                  <span className="w-10 text-right font-mono text-xs text-zinc-300">{bridgeBoost}%</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Unified Search / Link Bar */}
+          <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+            <form onSubmit={handleSearchOrPaste} className="flex gap-2">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search YouTube, or paste a YouTube / Spotify track or playlist link..."
+                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950 py-2.5 pl-10 pr-3 text-sm text-zinc-100 outline-none focus:border-violet-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={searching || !searchQuery.trim()}
+                className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+              >
+                <Link2 className="h-4 w-4" />
+                {searching ? 'Loading...' : 'Add / Search'}
+              </button>
+            </form>
+
+            {searchError && (
+              <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {searchError}
+              </p>
+            )}
+
+            {searchResults.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {searchResults.map((track) => (
+                  <div
+                    key={track.id}
+                    className="flex items-center gap-3 rounded-xl border border-zinc-800/80 bg-zinc-950/70 p-2.5 hover:border-zinc-700"
+                  >
+                    <img
+                      src={track.thumbnail}
+                      alt={track.title}
+                      className="h-12 w-16 shrink-0 rounded-lg object-cover bg-zinc-900"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-medium text-zinc-100">{track.title}</p>
+                      <p className="truncate text-[11px] text-zinc-400">
+                        {track.author} · {track.duration}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 gap-1">
+                      <button
+                        onClick={() => playTrackNow(track)}
+                        title="Play now"
+                        className="rounded-lg bg-violet-600/20 p-1.5 text-violet-300 hover:bg-violet-600 hover:text-white"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                      </button>
+                      <button
+                        onClick={() => addToQueue(track)}
+                        title="Add to queue"
+                        className="rounded-lg bg-zinc-800 p-1.5 text-zinc-300 hover:bg-zinc-700"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Sidebar: Shared Queue + Chat (4 cols) */}
+        <div className="flex flex-col gap-5 lg:col-span-4">
+          {/* Shared Queue */}
+          <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 flex flex-col max-h-80">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <ListMusic className="h-4 w-4 text-violet-400" />
+                Shared Queue
+              </h2>
+              <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">{queue.length}</span>
+            </div>
+
+            {queue.length === 0 ? (
+              <p className="py-6 text-center text-xs text-zinc-500">Queue is empty. Add songs from the search bar!</p>
+            ) : (
+              <div className="space-y-2 overflow-y-auto pr-1">
+                {queue.map((t, idx) => (
+                  <div
+                    key={t.id}
+                    className="flex items-center gap-2.5 rounded-xl border border-zinc-800/70 bg-zinc-950/60 p-2"
+                  >
+                    <span className="w-4 text-center font-mono text-[11px] text-zinc-500">{idx + 1}</span>
+                    <img src={t.thumbnail} alt="" className="h-9 w-12 shrink-0 rounded object-cover" />
+                    <div className="min-w-0 flex-1 cursor-pointer" onClick={() => playTrackNow(t)}>
+                      <p className="truncate text-xs font-medium text-zinc-200 hover:text-violet-300">{t.title}</p>
+                      <p className="truncate text-[10px] text-zinc-500">
+                        {t.duration} · Added by {t.addedBy || 'Friend'}
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => removeFromQueue(t.id)}
+                      className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Hangout Chat */}
+          <div className="flex flex-1 flex-col rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 min-h-[300px]">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <MessageSquare className="h-4 w-4 text-emerald-400" />
+                Hangout Chat
+              </h2>
+              <span className="flex items-center gap-1 text-[11px] text-zinc-400">
+                <Users className="h-3.5 w-3.5" />
+                {peerCount + 1}
+              </span>
+            </div>
+
+            <div className="flex-1 space-y-2 overflow-y-auto pr-1 text-xs max-h-64">
+              {messages.map((m) => (
+                <div key={m.id} className={m.type === 'system' ? 'text-center text-[11px] text-zinc-500 py-0.5' : ''}>
+                  {m.type === 'system' ? (
+                    <span>{m.text}</span>
+                  ) : (
+                    <div className="rounded-xl bg-zinc-950/70 px-3 py-2">
+                      <span className="font-semibold text-violet-300">{m.sender}: </span>
+                      <span className="text-zinc-200">{m.text}</span>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Quick Reactions */}
+            <div className="my-2.5 flex gap-1.5">
+              {['🔥', '🎧', '💜', '⚡', '🎶'].map((emoji) => (
+                <button
+                  key={emoji}
+                  onClick={() => sendChat(emoji, 'reaction')}
+                  className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 py-1 text-sm hover:bg-zinc-800"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendChat(chatInput);
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Message friend..."
+                className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-violet-500"
+              />
+              <button
+                type="submit"
+                disabled={!chatInput.trim()}
+                className="rounded-xl bg-violet-600 px-3 py-2 text-white hover:bg-violet-500 disabled:opacity-40"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          </div>
+        </div>
+      </main>
+
+      <AudioFixModal open={fixModalOpen} onClose={() => setFixModalOpen(false)} />
+    </div>
+  );
+}
+
+export default App;

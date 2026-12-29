@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "SyncWave Tab Audio Bridge",
+  "version": "1.0.0",
+  "description": "Detects SyncWave rooms and helps capture YouTube/Spotify tab audio without interrupting Google Meet screen sharing.",
+  "permissions": ["tabCapture", "activeTab"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SyncWave Audio Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.vercel.app/*", "http://localhost:*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
