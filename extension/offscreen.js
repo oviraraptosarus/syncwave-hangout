@@ -36,7 +36,7 @@ function forceStereoMusicOpus(sdp) {
       .replace(/;?stereo=\d+/g, '')
       .replace(/;?sprop-stereo=\d+/g, '')
       .replace(/;?maxaveragebitrate=\d+/g, '');
-    return `a=fmtp:${pt} ${cleaned};stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;minptime=10\r\n`;
+    return `a=fmtp:${pt} ${cleaned};stereo=1;sprop-stereo=1;maxaveragebitrate=160000;useinbandfec=1;minptime=20\r\n`;
   });
 }
 

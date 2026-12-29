@@ -97,6 +97,13 @@ export function RemoteStreamPlayer({
       stream.removeEventListener('addtrack', syncVideoElement);
       cancelAnimationFrame(animId);
       ctx?.close().catch(() => {});
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.srcObject = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
     };
   }, [stream, isLocalPreview]);
 

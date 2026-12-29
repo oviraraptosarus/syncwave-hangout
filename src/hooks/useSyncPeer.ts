@@ -186,7 +186,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
                 if (!params.encodings || params.encodings.length === 0) {
                   params.encodings = [{}];
                 }
-                params.encodings[0].maxBitrate = 320000;
+                params.encodings[0].maxBitrate = 160000;
                 sender.setParameters(params).catch(() => {});
               }
             }
