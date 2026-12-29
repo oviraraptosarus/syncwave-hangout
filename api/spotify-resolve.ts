@@ -1,16 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import yts from 'yt-search';
-
-interface ResolvedTrack {
-  videoId: string;
-  title: string;
-  author: string;
-  duration: string;
-  seconds: number;
-  thumbnail: string;
-  source: 'spotify';
-  spotifyUrl?: string;
-}
+import { searchYouTube, type YTVideoResult } from './_yt.js';
 
 function parseSpotifyUrl(raw: string): { type: 'track' | 'playlist' | 'album'; id: string } | null {
   try {
@@ -22,22 +11,6 @@ function parseSpotifyUrl(raw: string): { type: 'track' | 'playlist' | 'album'; i
   } catch {
     return null;
   }
-}
-
-async function resolveQueryToYouTube(query: string, coverArt?: string, spotifyUrl?: string): Promise<ResolvedTrack | null> {
-  const search = await yts(`${query} official audio`);
-  const top = search.videos?.[0];
-  if (!top) return null;
-  return {
-    videoId: top.videoId,
-    title: top.title,
-    author: top.author?.name || 'Spotify Match',
-    duration: top.duration?.timestamp || '0:00',
-    seconds: top.seconds || 0,
-    thumbnail: coverArt || top.thumbnail || `https://i.ytimg.com/vi/${top.videoId}/hqdefault.jpg`,
-    source: 'spotify',
-    spotifyUrl,
-  };
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -56,7 +29,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    // Use Spotify embed page which contains structured __NEXT_DATA__ without needing OAuth
     const embedUrl = `https://open.spotify.com/embed/${parsed.type}/${parsed.id}`;
     const pageResp = await fetch(embedUrl, {
       headers: {
@@ -105,10 +77,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(404).json({ error: 'Could not extract tracks from that Spotify link' });
     }
 
-    const resolved: ResolvedTrack[] = [];
+    const resolved: YTVideoResult[] = [];
     for (const item of trackQueries.slice(0, 10)) {
-      const match = await resolveQueryToYouTube(item.query, item.cover, rawUrl);
-      if (match) resolved.push(match);
+      const matches = await searchYouTube(`${item.query} official audio`, 1);
+      if (matches[0]) {
+        resolved.push({
+          ...matches[0],
+          thumbnail: item.cover || matches[0].thumbnail,
+          source: 'spotify',
+          spotifyUrl: rawUrl,
+        });
+      }
     }
 
     return res.status(200).json({ results: resolved });
