@@ -5,9 +5,15 @@ interface RemoteStreamPlayerProps {
   stream: MediaStream | null;
   volumePercent: number; // 0..200
   showVideoStage: boolean;
+  isLocalPreview?: boolean;
 }
 
-export function RemoteStreamPlayer({ stream, volumePercent, showVideoStage }: RemoteStreamPlayerProps) {
+export function RemoteStreamPlayer({
+  stream,
+  volumePercent,
+  showVideoStage,
+  isLocalPreview = false,
+}: RemoteStreamPlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -17,7 +23,6 @@ export function RemoteStreamPlayer({ stream, volumePercent, showVideoStage }: Re
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [hasVideo, setHasVideo] = useState(false);
 
-  // Attach remote stream to both <audio> (guaranteed WebRTC playback) and <video> if video track exists
   useEffect(() => {
     if (!stream) {
       setHasVideo(false);
@@ -30,17 +35,24 @@ export function RemoteStreamPlayer({ stream, volumePercent, showVideoStage }: Re
       return;
     }
 
-    const videoTracks = stream.getVideoTracks();
-    setHasVideo(videoTracks.length > 0);
+    const syncVideoElement = () => {
+      const videoTracks = stream.getVideoTracks();
+      const videoPresent = videoTracks.length > 0;
+      setHasVideo(videoPresent);
+      if (videoRef.current && videoPresent) {
+        if (videoRef.current.srcObject !== stream) {
+          videoRef.current.srcObject = stream;
+        }
+        videoRef.current.play().catch(() => {});
+      }
+    };
 
-    if (videoRef.current && videoTracks.length > 0) {
-      videoRef.current.srcObject = stream;
-      videoRef.current.play().catch(() => {});
-    }
+    syncVideoElement();
+    stream.addEventListener('addtrack', syncVideoElement);
 
-    // Play audio reliably via DOM <audio> element (fixes Chrome WebRTC-in-AudioContext silence bug)
+    // Only play audio out to speakers when receiving from friend (not local host preview)
     const audioEl = audioRef.current;
-    if (audioEl) {
+    if (!isLocalPreview && audioEl && stream.getAudioTracks().length > 0) {
       audioEl.srcObject = stream;
       audioEl.volume = Math.min(1, Math.max(0, volumePercent / 100));
       audioEl.play().catch(() => {
@@ -49,57 +61,62 @@ export function RemoteStreamPlayer({ stream, volumePercent, showVideoStage }: Re
     }
 
     // Visualizer + >100% GainNode boost
-    const ctx = new AudioContext();
-    ctxRef.current = ctx;
-    const source = ctx.createMediaStreamSource(stream);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 64;
-    source.connect(analyser);
-
-    // Only route extra boost through Web Audio if volume > 100%, otherwise <audio> plays cleanly
-    const gain = ctx.createGain();
-    gain.gain.value = volumePercent > 100 ? (volumePercent - 100) / 100 : 0;
-    gainNodeRef.current = gain;
-    analyser.connect(gain);
-    gain.connect(ctx.destination);
-
     let animId = 0;
-    const data = new Uint8Array(analyser.frequencyBinCount);
-    const draw = () => {
-      animId = requestAnimationFrame(draw);
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const c = canvas.getContext('2d');
-      if (!c) return;
-      analyser.getByteFrequencyData(data);
-      c.clearRect(0, 0, canvas.width, canvas.height);
-      const barW = canvas.width / data.length;
-      for (let i = 0; i < data.length; i++) {
-        const h = (data[i] / 255) * canvas.height;
-        const grad = c.createLinearGradient(0, canvas.height, 0, 0);
-        grad.addColorStop(0, '#6d28d9');
-        grad.addColorStop(1, '#a78bfa');
-        c.fillStyle = grad;
-        c.fillRect(i * barW + 1, canvas.height - h, barW - 2, Math.max(2, h));
+    let ctx: AudioContext | null = null;
+    if (stream.getAudioTracks().length > 0) {
+      ctx = new AudioContext();
+      ctxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      source.connect(analyser);
+
+      if (!isLocalPreview) {
+        const gain = ctx.createGain();
+        gain.gain.value = volumePercent > 100 ? (volumePercent - 100) / 100 : 0;
+        gainNodeRef.current = gain;
+        analyser.connect(gain);
+        gain.connect(ctx.destination);
       }
-    };
-    draw();
+
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const draw = () => {
+        animId = requestAnimationFrame(draw);
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const c = canvas.getContext('2d');
+        if (!c) return;
+        analyser.getByteFrequencyData(data);
+        c.clearRect(0, 0, canvas.width, canvas.height);
+        const barW = canvas.width / data.length;
+        for (let i = 0; i < data.length; i++) {
+          const h = (data[i] / 255) * canvas.height;
+          const grad = c.createLinearGradient(0, canvas.height, 0, 0);
+          grad.addColorStop(0, isLocalPreview ? '#10b981' : '#6d28d9');
+          grad.addColorStop(1, isLocalPreview ? '#6ee7b7' : '#a78bfa');
+          c.fillStyle = grad;
+          c.fillRect(i * barW + 1, canvas.height - h, barW - 2, Math.max(2, h));
+        }
+      };
+      draw();
+    }
 
     return () => {
+      stream.removeEventListener('addtrack', syncVideoElement);
       cancelAnimationFrame(animId);
-      ctx.close().catch(() => {});
+      ctx?.close().catch(() => {});
     };
-  }, [stream]);
+  }, [stream, isLocalPreview]);
 
-  // Update volume & boost in real time
   useEffect(() => {
+    if (isLocalPreview) return;
     if (audioRef.current) {
       audioRef.current.volume = Math.min(1, Math.max(0, volumePercent / 100));
     }
     if (gainNodeRef.current) {
       gainNodeRef.current.gain.value = volumePercent > 100 ? (volumePercent - 100) / 100 : 0;
     }
-  }, [volumePercent]);
+  }, [volumePercent, isLocalPreview]);
 
   const handleUnlockAudio = async () => {
     setAutoplayBlocked(false);
@@ -118,7 +135,7 @@ export function RemoteStreamPlayer({ stream, volumePercent, showVideoStage }: Re
     <>
       <audio ref={audioRef} autoPlay playsInline className="hidden" />
 
-      {autoplayBlocked && stream && (
+      {autoplayBlocked && stream && !isLocalPreview && (
         <button
           onClick={handleUnlockAudio}
           className="flex w-full items-center justify-center gap-2 rounded-2xl cta-violet px-4 py-3 text-sm font-semibold text-white transition"
@@ -139,8 +156,12 @@ export function RemoteStreamPlayer({ stream, volumePercent, showVideoStage }: Re
           <div className="rounded-2xl border border-white/10 bg-black/40 p-4">
             <div className="mb-2 flex items-center justify-between text-xs text-zinc-400">
               <span className="flex items-center gap-1.5">
-                <Volume2 className="h-3.5 w-3.5 text-violet-400" />
-                {stream ? 'Receiving Live Friend Stream' : 'Waiting for incoming stream...'}
+                <Volume2 className={`h-3.5 w-3.5 ${isLocalPreview ? 'text-emerald-400' : 'text-violet-400'}`} />
+                {stream
+                  ? isLocalPreview
+                    ? 'Broadcasting Live to Room (Audio + Video)'
+                    : 'Receiving Live Friend Stream'
+                  : 'Waiting for incoming stream...'}
               </span>
               <span className="font-mono text-zinc-300">{volumePercent}%</span>
             </div>

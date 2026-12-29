@@ -3,6 +3,7 @@ import { Mic, MonitorPlay, MonitorSpeaker, Radio, Square } from 'lucide-react';
 import { RemoteStreamPlayer } from './RemoteStreamPlayer';
 
 interface LiveAudioBridgeProps {
+  localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   isBroadcasting: boolean;
   volumeBoost: number; // 0 to 200
@@ -11,6 +12,7 @@ interface LiveAudioBridgeProps {
 }
 
 export function LiveAudioBridge({
+  localStream,
   remoteStream,
   isBroadcasting,
   volumeBoost,
@@ -114,8 +116,13 @@ export function LiveAudioBridge({
         )}
       </div>
 
-      {/* Incoming Video + Audio Visualizer */}
-      <RemoteStreamPlayer stream={remoteStream} volumePercent={volumeBoost} showVideoStage={true} />
+      {/* Incoming Video + Audio Visualizer (or Local Host Broadcast Preview) */}
+      <RemoteStreamPlayer
+        stream={remoteStream || localStream}
+        volumePercent={volumeBoost}
+        showVideoStage={true}
+        isLocalPreview={!remoteStream && Boolean(localStream)}
+      />
 
       {/* Virtual Audio Cable / Stereo Mix (Zero Screen Share) */}
       <div className="rounded-2xl border border-white/10 bg-black/35 p-4 space-y-3">

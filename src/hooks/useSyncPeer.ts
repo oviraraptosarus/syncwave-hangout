@@ -23,6 +23,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [peerCount, setPeerCount] = useState(0);
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [isBroadcasting, setIsBroadcasting] = useState(false);
 
@@ -154,6 +155,9 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
 
   const startMediaStream = useCallback(
     (stream: MediaStream, label?: string) => {
+      if (localStreamRef.current === stream) {
+        return;
+      }
       if (roomRef.current && localStreamRef.current) {
         try {
           roomRef.current.removeStream(localStreamRef.current);
@@ -164,6 +168,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
       }
 
       localStreamRef.current = stream;
+      setLocalStream(stream);
       setIsBroadcasting(true);
 
       if (roomRef.current) {
@@ -186,6 +191,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
+    setLocalStream(null);
     setIsBroadcasting(false);
     sendMessage({ type: 'STREAM_STATUS', active: false });
   }, [sendMessage]);
@@ -195,6 +201,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
     errorMsg,
     latencyMs,
     peerCount,
+    localStream,
     remoteStream,
     isBroadcasting,
     sendMessage,

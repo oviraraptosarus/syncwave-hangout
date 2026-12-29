@@ -210,6 +210,7 @@ export function App() {
     errorMsg,
     latencyMs,
     peerCount,
+    localStream,
     remoteStream,
     isBroadcasting,
     sendMessage,
@@ -251,11 +252,14 @@ export function App() {
           if (!e.streams[0]) {
             fallbackStream.addTrack(e.track);
           }
-          setMode('bridge');
-          startMediaStream(stream, data.tabTitle || 'Chrome Tab Stream');
           if (!announced) {
             announced = true;
-            appendSystemMsg(`Streaming "${data.tabTitle || 'Music Tab'}" live via Chrome Extension!`);
+            setMode('bridge');
+            // Brief delay so both audio & video tracks attach before Trystero calls addStream
+            setTimeout(() => {
+              startMediaStream(stream, data.tabTitle || 'Chrome Tab Stream');
+              appendSystemMsg(`Streaming "${data.tabTitle || 'Music Tab'}" live via Chrome Extension!`);
+            }, 60);
           }
         };
 
@@ -684,6 +688,7 @@ export function App() {
           ) : (
             <div className="space-y-4">
               <LiveAudioBridge
+                localStream={localStream}
                 remoteStream={remoteStream}
                 isBroadcasting={isBroadcasting}
                 volumeBoost={bridgeBoost}
