@@ -60,7 +60,7 @@ export function RemoteStreamPlayer({
       });
     }
 
-    // Visualizer + >100% GainNode boost
+    // Visualizer only (never connect to ctx.destination so we avoid dual-output comb filtering!)
     let animId = 0;
     let ctx: AudioContext | null = null;
     if (stream.getAudioTracks().length > 0) {
@@ -70,14 +70,6 @@ export function RemoteStreamPlayer({
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 64;
       source.connect(analyser);
-
-      if (!isLocalPreview) {
-        const gain = ctx.createGain();
-        gain.gain.value = volumePercent > 100 ? (volumePercent - 100) / 100 : 0;
-        gainNodeRef.current = gain;
-        analyser.connect(gain);
-        gain.connect(ctx.destination);
-      }
 
       const data = new Uint8Array(analyser.frequencyBinCount);
       const draw = () => {

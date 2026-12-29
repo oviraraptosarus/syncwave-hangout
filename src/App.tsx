@@ -84,7 +84,7 @@ export function App() {
   const [playback, setPlayback] = useState<PlaybackState>(() => initialSession?.playback ?? INITIAL_PLAYBACK);
   const [queue, setQueue] = useState<Track[]>(() => initialSession?.queue ?? []);
   const [volume, setVolume] = useState(85);
-  const [bridgeBoost, setBridgeBoost] = useState(120);
+  const [bridgeBoost, setBridgeBoost] = useState(100);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -270,6 +270,17 @@ export function App() {
         pendingCandidates = [];
 
         const answer = await extPc.createAnswer();
+        if (answer.sdp) {
+          answer.sdp = answer.sdp.replace(/a=fmtp:(\d+) (.*)\r?\n/g, (line, pt, params) => {
+            if (!answer.sdp?.includes(`a=rtpmap:${pt} opus/48000`)) return line;
+            const cleaned = params
+              .replace(/;?usedtx=\d+/g, '')
+              .replace(/;?stereo=\d+/g, '')
+              .replace(/;?sprop-stereo=\d+/g, '')
+              .replace(/;?maxaveragebitrate=\d+/g, '');
+            return `a=fmtp:${pt} ${cleaned};stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;minptime=10\r\n`;
+          });
+        }
         await extPc.setLocalDescription(answer);
         window.postMessage({ type: 'SYNCWAVE_PAGE_ANSWER', sdp: answer.sdp }, '*');
       } else if (data.type === 'SYNCWAVE_EXT_ICE' && data.candidate) {

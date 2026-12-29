@@ -173,6 +173,25 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
 
       if (roomRef.current) {
         roomRef.current.addStream(stream);
+        // Boost WebRTC audio sender bitrate to 320kbps stereo music quality
+        setTimeout(() => {
+          if (!roomRef.current) return;
+          const peers = roomRef.current.getPeers();
+          for (const info of Object.values(peers)) {
+            const pc = info.connection;
+            if (!pc) continue;
+            for (const sender of pc.getSenders()) {
+              if (sender.track?.kind === 'audio') {
+                const params = sender.getParameters();
+                if (!params.encodings || params.encodings.length === 0) {
+                  params.encodings = [{}];
+                }
+                params.encodings[0].maxBitrate = 320000;
+                sender.setParameters(params).catch(() => {});
+              }
+            }
+          }
+        }, 300);
       }
       sendMessage({ type: 'STREAM_STATUS', active: true, label });
     },

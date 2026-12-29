@@ -28,12 +28,28 @@ function stopAll() {
   }
 }
 
+function forceStereoMusicOpus(sdp) {
+  return sdp.replace(/a=fmtp:(\d+) (.*)\r?\n/g, (line, pt, params) => {
+    if (!sdp.includes(`a=rtpmap:${pt} opus/48000`)) return line;
+    const cleaned = params
+      .replace(/;?usedtx=\d+/g, '')
+      .replace(/;?stereo=\d+/g, '')
+      .replace(/;?sprop-stereo=\d+/g, '')
+      .replace(/;?maxaveragebitrate=\d+/g, '');
+    return `a=fmtp:${pt} ${cleaned};stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;minptime=10\r\n`;
+  });
+}
+
 async function getTabMediaStream(streamId, includeVideo) {
   return navigator.mediaDevices.getUserMedia({
     audio: {
       mandatory: {
         chromeMediaSource: 'tab',
         chromeMediaSourceId: streamId,
+        googEchoCancellation: false,
+        googAutoGainControl: false,
+        googNoiseSuppression: false,
+        googHighpassFilter: false,
       },
     },
     video: includeVideo
@@ -91,6 +107,7 @@ async function startCapture(streamId, tabTitle, includeVideo) {
   };
 
   const offer = await pc.createOffer();
+  offer.sdp = forceStereoMusicOpus(offer.sdp);
   await pc.setLocalDescription(offer);
 
   chrome.runtime.sendMessage({
