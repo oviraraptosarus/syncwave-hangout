@@ -175,6 +175,53 @@ export function App() {
 
   sendStateRef.current = sendMessage;
 
+  // Receive live tab audio from the SyncWave Chrome Extension (zero screen-share popup)
+  useEffect(() => {
+    let extPc: RTCPeerConnection | null = null;
+
+    const onMessage = async (event: MessageEvent) => {
+      if (event.source !== window || !event.data) return;
+      const data = event.data;
+
+      if (data.type === 'SYNCWAVE_EXT_OFFER' && data.sdp) {
+        if (extPc) extPc.close();
+        extPc = new RTCPeerConnection();
+
+        extPc.onicecandidate = (e) => {
+          if (e.candidate) {
+            window.postMessage({ type: 'SYNCWAVE_PAGE_ICE', candidate: e.candidate.toJSON() }, '*');
+          }
+        };
+
+        extPc.ontrack = (e) => {
+          const stream = e.streams[0] || new MediaStream([e.track]);
+          setMode('bridge');
+          startAudioStream(stream, data.tabTitle || 'Chrome Tab Audio');
+          appendSystemMsg(`Streaming "${data.tabTitle || 'Music Tab'}" live via Chrome Extension!`);
+        };
+
+        await extPc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: data.sdp }));
+        const answer = await extPc.createAnswer();
+        await extPc.setLocalDescription(answer);
+        window.postMessage({ type: 'SYNCWAVE_PAGE_ANSWER', sdp: answer.sdp }, '*');
+      } else if (data.type === 'SYNCWAVE_EXT_ICE' && extPc && data.candidate) {
+        extPc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
+      } else if (data.type === 'SYNCWAVE_EXT_STOPPED') {
+        if (extPc) {
+          extPc.close();
+          extPc = null;
+        }
+        stopAudioStream();
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      if (extPc) extPc.close();
+    };
+  }, [startAudioStream, stopAudioStream, appendSystemMsg]);
+
   const createRoom = () => {
     const code = generateRoomCode();
     setIsHost(true);

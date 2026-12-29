@@ -1,0 +1,33 @@
+const statusEl = document.getElementById('status');
+
+document.getElementById('startBtn').addEventListener('click', async () => {
+  statusEl.style.color = '#a1a1aa';
+  statusEl.textContent = 'Starting audio capture...';
+
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) {
+    statusEl.style.color = '#fca5a5';
+    statusEl.textContent = 'No active tab found.';
+    return;
+  }
+
+  chrome.runtime.sendMessage(
+    { type: 'START_TAB_CAPTURE', tabId: tab.id, tabTitle: tab.title },
+    (resp) => {
+      if (resp?.ok) {
+        statusEl.style.color = '#6ee7b7';
+        statusEl.textContent = `Streaming "${tab.title?.slice(0, 28) || 'Tab'}" to SyncWave!`;
+      } else {
+        statusEl.style.color = '#fca5a5';
+        statusEl.textContent = resp?.error || 'Failed to start capture.';
+      }
+    }
+  );
+});
+
+document.getElementById('stopBtn').addEventListener('click', () => {
+  chrome.runtime.sendMessage({ type: 'STOP_TAB_CAPTURE' }, () => {
+    statusEl.style.color = '#a1a1aa';
+    statusEl.textContent = 'Stopped streaming.';
+  });
+});

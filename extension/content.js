@@ -1,6 +1,28 @@
+chrome.runtime.sendMessage({ type: 'REGISTER_SYNCWAVE_TAB' }).catch(() => {});
+
 window.addEventListener('message', (event) => {
   if (event.source !== window || !event.data) return;
+
   if (event.data.type === 'SYNCWAVE_EXT_PING') {
-    window.postMessage({ type: 'SYNCWAVE_EXT_PONG', version: '1.0.0' }, '*');
+    chrome.runtime.sendMessage({ type: 'REGISTER_SYNCWAVE_TAB' }).catch(() => {});
+    window.postMessage({ type: 'SYNCWAVE_EXT_PONG', version: '1.1.0' }, '*');
+    return;
+  }
+
+  if (event.data.type === 'SYNCWAVE_PAGE_ANSWER' || event.data.type === 'SYNCWAVE_PAGE_ICE') {
+    chrome.runtime.sendMessage({
+      target: 'offscreen-relay',
+      payload: event.data,
+    }).catch(() => {});
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (
+    msg.type === 'SYNCWAVE_EXT_OFFER' ||
+    msg.type === 'SYNCWAVE_EXT_ICE' ||
+    msg.type === 'SYNCWAVE_EXT_STOPPED'
+  ) {
+    window.postMessage(msg, '*');
   }
 });
