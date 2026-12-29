@@ -3,12 +3,14 @@ async function getState() {
     'syncwaveTabId',
     'capturedTabId',
     'capturedTabTitle',
+    'includeVideo',
     'isStreaming',
   ]);
   return {
     syncwaveTabId: data.syncwaveTabId ?? null,
     capturedTabId: data.capturedTabId ?? null,
     capturedTabTitle: data.capturedTabTitle ?? 'Music Tab',
+    includeVideo: data.includeVideo ?? true,
     isStreaming: Boolean(data.isStreaming),
   };
 }
@@ -26,8 +28,18 @@ async function ensureOffscreen() {
   await chrome.offscreen.createDocument({
     url: 'offscreen.html',
     reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK', 'WEB_RTC'],
-    justification: 'Capture active music tab audio and stream to SyncWave room via WebRTC.',
+    justification: 'Capture active music tab audio & video and stream to SyncWave room via WebRTC.',
   });
+
+  // Wait briefly for offscreen.js listener to initialize
+  for (let i = 0; i < 15; i++) {
+    try {
+      const res = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'OFFSCREEN_PING' });
+      if (res?.ok) return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
 
 async function findSyncWaveTab() {
@@ -40,17 +52,43 @@ async function findSyncWaveTab() {
   return match?.id ?? null;
 }
 
-async function startOrRefreshCapture(tabId, tabTitle, isRefresh = false) {
+async function ensureContentScript(tabId) {
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'PING_CONTENT' });
+    if (res?.ok) return;
+  } catch {
+    // Content script not yet injected (e.g. tab was open before extension reload)
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ['content.js'],
+  });
+}
+
+async function startOrRefreshCapture(tabId, tabTitle, includeVideo, isRefresh = false) {
   const state = await getState();
-  const targetSyncTab = state.syncwaveTabId ?? (await findSyncWaveTab());
+  let targetSyncTab = state.syncwaveTabId;
+  if (targetSyncTab) {
+    try {
+      await chrome.tabs.get(targetSyncTab);
+    } catch {
+      targetSyncTab = null;
+    }
+  }
+  if (!targetSyncTab) {
+    targetSyncTab = await findSyncWaveTab();
+  }
   if (!targetSyncTab) {
     throw new Error('Open your SyncWave room tab first!');
   }
+
+  await ensureContentScript(targetSyncTab);
 
   await setState({
     syncwaveTabId: targetSyncTab,
     capturedTabId: tabId,
     capturedTabTitle: tabTitle || 'Music Tab',
+    includeVideo: Boolean(includeVideo),
     isStreaming: true,
   });
 
@@ -59,15 +97,19 @@ async function startOrRefreshCapture(tabId, tabTitle, isRefresh = false) {
     targetTabId: tabId,
   });
 
-  chrome.runtime.sendMessage({
+  const resp = await chrome.runtime.sendMessage({
     target: 'offscreen',
     type: isRefresh ? 'OFFSCREEN_REPLACE_STREAM' : 'OFFSCREEN_START',
     streamId,
     tabTitle: tabTitle || 'Music Tab',
+    includeVideo: Boolean(includeVideo),
   });
+
+  if (resp && !resp.ok) {
+    throw new Error(resp.error || 'Offscreen capture failed');
+  }
 }
 
-// Auto-recover if the captured tab navigates to a new video/page and drops the track
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   const state = await getState();
   if (!state.isStreaming || state.capturedTabId !== tabId) return;
@@ -76,9 +118,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     await setState({ capturedTabTitle: changeInfo.title });
   }
 
-  // If the tab did a full page reload/process swap, refresh the capture automatically
   if (changeInfo.status === 'complete') {
-    startOrRefreshCapture(tabId, tab.title || state.capturedTabTitle, true).catch(() => {});
+    startOrRefreshCapture(tabId, tab.title || state.capturedTabTitle, state.includeVideo, true).catch(() => {});
   }
 });
 
@@ -105,7 +146,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'START_TAB_CAPTURE') {
-    startOrRefreshCapture(msg.tabId, msg.tabTitle, false)
+    startOrRefreshCapture(msg.tabId, msg.tabTitle, msg.includeVideo ?? true, false)
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
@@ -117,7 +158,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (state.isStreaming && state.capturedTabId) {
         try {
           const tab = await chrome.tabs.get(state.capturedTabId);
-          await startOrRefreshCapture(state.capturedTabId, tab.title || state.capturedTabTitle, true);
+          await startOrRefreshCapture(
+            state.capturedTabId,
+            tab.title || state.capturedTabTitle,
+            state.includeVideo,
+            true
+          );
         } catch {
           await setState({ isStreaming: false, capturedTabId: null });
         }
@@ -144,7 +190,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  // Relay WebRTC signaling between offscreen.js and SyncWave tab
   if (msg.target === 'syncwave-tab') {
     getState().then((state) => {
       if (state.syncwaveTabId) {

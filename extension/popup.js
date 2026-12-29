@@ -1,15 +1,19 @@
 const statusEl = document.getElementById('status');
+const videoToggle = document.getElementById('videoToggle');
 
 chrome.runtime.sendMessage({ type: 'GET_STREAM_STATUS' }, (state) => {
   if (state?.isStreaming) {
     statusEl.style.color = '#6ee7b7';
     statusEl.textContent = `Currently streaming "${(state.capturedTabTitle || 'Tab').slice(0, 28)}"`;
   }
+  if (typeof state?.includeVideo === 'boolean') {
+    videoToggle.checked = state.includeVideo;
+  }
 });
 
 document.getElementById('startBtn').addEventListener('click', async () => {
   statusEl.style.color = '#a1a1aa';
-  statusEl.textContent = 'Starting audio capture...';
+  statusEl.textContent = 'Starting capture...';
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) {
@@ -19,7 +23,12 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   }
 
   chrome.runtime.sendMessage(
-    { type: 'START_TAB_CAPTURE', tabId: tab.id, tabTitle: tab.title },
+    {
+      type: 'START_TAB_CAPTURE',
+      tabId: tab.id,
+      tabTitle: tab.title,
+      includeVideo: videoToggle.checked,
+    },
     (resp) => {
       if (resp?.ok) {
         statusEl.style.color = '#6ee7b7';

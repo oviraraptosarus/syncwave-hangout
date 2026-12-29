@@ -2,6 +2,7 @@ let capturedStream = null;
 let pc = null;
 let localAudioCtx = null;
 let localSource = null;
+let pendingCandidates = [];
 
 function stopStreamOnly() {
   if (localSource) {
@@ -16,6 +17,7 @@ function stopStreamOnly() {
 
 function stopAll() {
   stopStreamOnly();
+  pendingCandidates = [];
   if (pc) {
     pc.close();
     pc = null;
@@ -26,7 +28,7 @@ function stopAll() {
   }
 }
 
-async function getTabMediaStream(streamId) {
+async function getTabMediaStream(streamId, includeVideo) {
   return navigator.mediaDevices.getUserMedia({
     audio: {
       mandatory: {
@@ -34,7 +36,17 @@ async function getTabMediaStream(streamId) {
         chromeMediaSourceId: streamId,
       },
     },
-    video: false,
+    video: includeVideo
+      ? {
+          mandatory: {
+            chromeMediaSource: 'tab',
+            chromeMediaSourceId: streamId,
+            maxWidth: 1280,
+            maxHeight: 720,
+            maxFrameRate: 30,
+          },
+        }
+      : false,
   });
 }
 
@@ -42,27 +54,32 @@ function attachLocalAudioAndWatcher(stream) {
   stopStreamOnly();
   capturedStream = stream;
 
-  if (!localAudioCtx || localAudioCtx.state === 'closed') {
-    localAudioCtx = new AudioContext();
+  if (stream.getAudioTracks().length > 0) {
+    if (!localAudioCtx || localAudioCtx.state === 'closed') {
+      localAudioCtx = new AudioContext();
+    }
+    if (localAudioCtx.state === 'suspended') {
+      localAudioCtx.resume().catch(() => {});
+    }
+    localSource = localAudioCtx.createMediaStreamSource(stream);
+    localSource.connect(localAudioCtx.destination);
   }
-  localSource = localAudioCtx.createMediaStreamSource(stream);
-  localSource.connect(localAudioCtx.destination);
 
-  const track = stream.getAudioTracks()[0];
-  if (track) {
-    track.onended = () => {
+  const primaryTrack = stream.getAudioTracks()[0] || stream.getVideoTracks()[0];
+  if (primaryTrack) {
+    primaryTrack.onended = () => {
       chrome.runtime.sendMessage({ type: 'OFFSCREEN_TRACK_ENDED' }).catch(() => {});
     };
   }
 }
 
-async function startCapture(streamId, tabTitle) {
+async function startCapture(streamId, tabTitle, includeVideo) {
   stopAll();
-  const stream = await getTabMediaStream(streamId);
+  const stream = await getTabMediaStream(streamId, includeVideo);
   attachLocalAudioAndWatcher(stream);
 
   pc = new RTCPeerConnection();
-  stream.getAudioTracks().forEach((track) => pc.addTrack(track, stream));
+  stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
   pc.onicecandidate = (e) => {
     if (e.candidate) {
@@ -86,46 +103,79 @@ async function startCapture(streamId, tabTitle) {
   });
 }
 
-async function replaceStream(streamId, tabTitle) {
+async function replaceStream(streamId, tabTitle, includeVideo) {
   if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') {
-    return startCapture(streamId, tabTitle);
+    return startCapture(streamId, tabTitle, includeVideo);
   }
 
-  const stream = await getTabMediaStream(streamId);
+  const stream = await getTabMediaStream(streamId, includeVideo);
   attachLocalAudioAndWatcher(stream);
 
-  const newTrack = stream.getAudioTracks()[0];
-  const sender = pc.getSenders().find((s) => s.track?.kind === 'audio' || !s.track);
-  if (sender && newTrack) {
-    await sender.replaceTrack(newTrack);
-  } else {
-    return startCapture(streamId, tabTitle);
+  const newAudio = stream.getAudioTracks()[0];
+  const newVideo = stream.getVideoTracks()[0];
+
+  const audioSender = pc.getSenders().find((s) => s.track?.kind === 'audio');
+  const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+
+  if (audioSender && newAudio) {
+    await audioSender.replaceTrack(newAudio);
+  }
+  if (videoSender && newVideo) {
+    await videoSender.replaceTrack(newVideo);
+  }
+  if ((!audioSender && newAudio) || (!videoSender && newVideo)) {
+    return startCapture(streamId, tabTitle, includeVideo);
   }
 }
 
-// Keep MV3 service worker warm while streaming
 setInterval(() => {
   if (capturedStream) {
     chrome.runtime.sendMessage({ type: 'KEEPALIVE' }).catch(() => {});
   }
 }, 20000);
 
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.target !== 'offscreen') return;
 
+  if (msg.type === 'OFFSCREEN_PING') {
+    sendResponse({ ok: true });
+    return;
+  }
+
   if (msg.type === 'OFFSCREEN_START') {
-    startCapture(msg.streamId, msg.tabTitle).catch((err) => {
-      console.error('Offscreen capture error:', err);
-    });
-  } else if (msg.type === 'OFFSCREEN_REPLACE_STREAM') {
-    replaceStream(msg.streamId, msg.tabTitle).catch((err) => {
-      console.error('Offscreen replace error:', err);
-    });
-  } else if (msg.type === 'OFFSCREEN_STOP') {
+    startCapture(msg.streamId, msg.tabTitle, msg.includeVideo)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'OFFSCREEN_REPLACE_STREAM') {
+    replaceStream(msg.streamId, msg.tabTitle, msg.includeVideo)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'OFFSCREEN_STOP') {
     stopAll();
-  } else if (msg.type === 'SYNCWAVE_PAGE_ANSWER' && pc) {
-    pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: msg.sdp })).catch(() => {});
-  } else if (msg.type === 'SYNCWAVE_PAGE_ICE' && pc && msg.candidate) {
-    pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === 'SYNCWAVE_PAGE_ANSWER' && pc) {
+    pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: msg.sdp }))
+      .then(async () => {
+        for (const cand of pendingCandidates) {
+          await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
+        pendingCandidates = [];
+      })
+      .catch(() => {});
+  } else if (msg.type === 'SYNCWAVE_PAGE_ICE' && msg.candidate) {
+    if (pc && pc.remoteDescription) {
+      pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+    } else {
+      pendingCandidates.push(msg.candidate);
+    }
   }
 });

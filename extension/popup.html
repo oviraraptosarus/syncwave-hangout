@@ -3,22 +3,27 @@
   <head>
     <meta charset="UTF-8" />
     <style>
-      body { font-family: system-ui, sans-serif; background: #09090b; color: #f4f4f5; width: 290px; padding: 14px; margin: 0; }
+      body { font-family: system-ui, sans-serif; background: #09090b; color: #f4f4f5; width: 300px; padding: 14px; margin: 0; }
       h3 { margin: 0 0 6px; font-size: 15px; color: #a78bfa; }
-      p { margin: 0 0 12px; font-size: 12px; color: #a1a1aa; line-height: 1.45; }
+      p { margin: 0 0 10px; font-size: 12px; color: #a1a1aa; line-height: 1.45; }
+      label { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #e4e4e7; margin-bottom: 12px; cursor: pointer; }
       button { width: 100%; padding: 10px; border: 0; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; margin-bottom: 8px; }
       #startBtn { background: #7c3aed; color: #fff; }
       #startBtn:hover { background: #6d28d9; }
       #stopBtn { background: #27272a; color: #fca5a5; }
       #stopBtn:hover { background: #3f3f46; }
-      #status { font-size: 11px; color: #6ee7b7; min-height: 16px; }
+      #status { font-size: 11px; color: #6ee7b7; min-height: 16px; line-height: 1.4; }
     </style>
   </head>
   <body>
-    <h3>SyncWave Audio Bridge</h3>
+    <h3>SyncWave Audio &amp; Video Bridge</h3>
     <p>
-      Open YouTube, YouTube Music, or Spotify in this tab, then click below to stream its audio straight to your SyncWave room—without interrupting Google Meet.
+      Open YouTube, YouTube Music, or Spotify in this tab, then click below to stream directly to your SyncWave room—without interrupting Google Meet.
     </p>
+    <label>
+      <input type="checkbox" id="videoToggle" checked />
+      Include Tab Video (720p) + Stereo Audio
+    </label>
     <button id="startBtn">Stream This Tab to SyncWave</button>
     <button id="stopBtn">Stop Streaming</button>
     <div id="status"></div>

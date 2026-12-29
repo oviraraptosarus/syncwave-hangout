@@ -223,9 +223,11 @@ export function App() {
 
   sendStateRef.current = sendMessage;
 
-  // Receive live tab audio from the SyncWave Chrome Extension
+  // Receive live tab audio & video from the SyncWave Chrome Extension
   useEffect(() => {
     let extPc: RTCPeerConnection | null = null;
+    let pendingCandidates: RTCIceCandidateInit[] = [];
+    let announced = false;
 
     const onMessage = async (event: MessageEvent) => {
       if (event.source !== window || !event.data) return;
@@ -233,7 +235,10 @@ export function App() {
 
       if (data.type === 'SYNCWAVE_EXT_OFFER' && data.sdp) {
         if (extPc) extPc.close();
+        pendingCandidates = [];
+        announced = false;
         extPc = new RTCPeerConnection();
+        const fallbackStream = new MediaStream();
 
         extPc.onicecandidate = (e) => {
           if (e.candidate) {
@@ -242,19 +247,35 @@ export function App() {
         };
 
         extPc.ontrack = (e) => {
-          const stream = e.streams[0] || new MediaStream([e.track]);
+          const stream = e.streams[0] || fallbackStream;
+          if (!e.streams[0]) {
+            fallbackStream.addTrack(e.track);
+          }
           setMode('bridge');
-          startMediaStream(stream, data.tabTitle || 'Chrome Tab Audio');
-          appendSystemMsg(`Streaming "${data.tabTitle || 'Music Tab'}" live via Chrome Extension!`);
+          startMediaStream(stream, data.tabTitle || 'Chrome Tab Stream');
+          if (!announced) {
+            announced = true;
+            appendSystemMsg(`Streaming "${data.tabTitle || 'Music Tab'}" live via Chrome Extension!`);
+          }
         };
 
         await extPc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: data.sdp }));
+        for (const cand of pendingCandidates) {
+          await extPc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
+        pendingCandidates = [];
+
         const answer = await extPc.createAnswer();
         await extPc.setLocalDescription(answer);
         window.postMessage({ type: 'SYNCWAVE_PAGE_ANSWER', sdp: answer.sdp }, '*');
-      } else if (data.type === 'SYNCWAVE_EXT_ICE' && extPc && data.candidate) {
-        extPc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
+      } else if (data.type === 'SYNCWAVE_EXT_ICE' && data.candidate) {
+        if (extPc && extPc.remoteDescription) {
+          extPc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
+        } else {
+          pendingCandidates.push(data.candidate);
+        }
       } else if (data.type === 'SYNCWAVE_EXT_STOPPED') {
+        pendingCandidates = [];
         if (extPc) {
           extPc.close();
           extPc = null;
