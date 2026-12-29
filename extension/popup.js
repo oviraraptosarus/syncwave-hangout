@@ -1,5 +1,12 @@
 const statusEl = document.getElementById('status');
 
+chrome.runtime.sendMessage({ type: 'GET_STREAM_STATUS' }, (state) => {
+  if (state?.isStreaming) {
+    statusEl.style.color = '#6ee7b7';
+    statusEl.textContent = `Currently streaming "${(state.capturedTabTitle || 'Tab').slice(0, 28)}"`;
+  }
+});
+
 document.getElementById('startBtn').addEventListener('click', async () => {
   statusEl.style.color = '#a1a1aa';
   statusEl.textContent = 'Starting audio capture...';

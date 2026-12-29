@@ -1,15 +1,24 @@
 let capturedStream = null;
 let pc = null;
 let localAudioCtx = null;
+let localSource = null;
 
-function stopAll() {
-  if (pc) {
-    pc.close();
-    pc = null;
+function stopStreamOnly() {
+  if (localSource) {
+    localSource.disconnect();
+    localSource = null;
   }
   if (capturedStream) {
     capturedStream.getTracks().forEach((t) => t.stop());
     capturedStream = null;
+  }
+}
+
+function stopAll() {
+  stopStreamOnly();
+  if (pc) {
+    pc.close();
+    pc = null;
   }
   if (localAudioCtx) {
     localAudioCtx.close().catch(() => {});
@@ -17,10 +26,8 @@ function stopAll() {
   }
 }
 
-async function startCapture(streamId, tabTitle) {
-  stopAll();
-
-  const stream = await navigator.mediaDevices.getUserMedia({
+async function getTabMediaStream(streamId) {
+  return navigator.mediaDevices.getUserMedia({
     audio: {
       mandatory: {
         chromeMediaSource: 'tab',
@@ -29,13 +36,30 @@ async function startCapture(streamId, tabTitle) {
     },
     video: false,
   });
+}
 
+function attachLocalAudioAndWatcher(stream) {
+  stopStreamOnly();
   capturedStream = stream;
 
-  // Keep audio audible locally for the host!
-  localAudioCtx = new AudioContext();
-  const source = localAudioCtx.createMediaStreamSource(stream);
-  source.connect(localAudioCtx.destination);
+  if (!localAudioCtx || localAudioCtx.state === 'closed') {
+    localAudioCtx = new AudioContext();
+  }
+  localSource = localAudioCtx.createMediaStreamSource(stream);
+  localSource.connect(localAudioCtx.destination);
+
+  const track = stream.getAudioTracks()[0];
+  if (track) {
+    track.onended = () => {
+      chrome.runtime.sendMessage({ type: 'OFFSCREEN_TRACK_ENDED' }).catch(() => {});
+    };
+  }
+}
+
+async function startCapture(streamId, tabTitle) {
+  stopAll();
+  const stream = await getTabMediaStream(streamId);
+  attachLocalAudioAndWatcher(stream);
 
   pc = new RTCPeerConnection();
   stream.getAudioTracks().forEach((track) => pc.addTrack(track, stream));
@@ -62,12 +86,40 @@ async function startCapture(streamId, tabTitle) {
   });
 }
 
+async function replaceStream(streamId, tabTitle) {
+  if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+    return startCapture(streamId, tabTitle);
+  }
+
+  const stream = await getTabMediaStream(streamId);
+  attachLocalAudioAndWatcher(stream);
+
+  const newTrack = stream.getAudioTracks()[0];
+  const sender = pc.getSenders().find((s) => s.track?.kind === 'audio' || !s.track);
+  if (sender && newTrack) {
+    await sender.replaceTrack(newTrack);
+  } else {
+    return startCapture(streamId, tabTitle);
+  }
+}
+
+// Keep MV3 service worker warm while streaming
+setInterval(() => {
+  if (capturedStream) {
+    chrome.runtime.sendMessage({ type: 'KEEPALIVE' }).catch(() => {});
+  }
+}, 20000);
+
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.target !== 'offscreen') return;
 
   if (msg.type === 'OFFSCREEN_START') {
     startCapture(msg.streamId, msg.tabTitle).catch((err) => {
       console.error('Offscreen capture error:', err);
+    });
+  } else if (msg.type === 'OFFSCREEN_REPLACE_STREAM') {
+    replaceStream(msg.streamId, msg.tabTitle).catch((err) => {
+      console.error('Offscreen replace error:', err);
     });
   } else if (msg.type === 'OFFSCREEN_STOP') {
     stopAll();
