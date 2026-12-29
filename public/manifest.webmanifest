@@ -1,0 +1,16 @@
+{
+  "name": "SyncWave — Studio Music Hangout",
+  "short_name": "SyncWave",
+  "description": "Listen to YouTube and Spotify together in sync alongside Google Meet.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#07070c",
+  "theme_color": "#07070c",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

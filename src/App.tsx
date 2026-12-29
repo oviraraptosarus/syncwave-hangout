@@ -81,6 +81,7 @@ export function App() {
   const [joinInput, setJoinInput] = useState('');
 
   const [mode, setMode] = useState<'sync' | 'bridge'>(() => initialSession?.mode ?? 'sync');
+  const [mobileTab, setMobileTab] = useState<'stage' | 'queue' | 'chat'>('stage');
   const [playback, setPlayback] = useState<PlaybackState>(() => initialSession?.playback ?? INITIAL_PLAYBACK);
   const [queue, setQueue] = useState<Track[]>(() => initialSession?.queue ?? []);
   const [volume, setVolume] = useState(85);
@@ -608,9 +609,9 @@ export function App() {
       </header>
 
       {/* Main Bento Grid */}
-      <main className="relative z-10 mx-auto mt-4 grid w-full max-w-7xl flex-1 grid-cols-1 gap-5 px-4 pb-8 lg:grid-cols-12">
+      <main className="relative z-10 mx-auto mt-4 grid w-full max-w-7xl flex-1 grid-cols-1 gap-5 px-4 pb-24 lg:pb-8 lg:grid-cols-12">
         {/* Left Stage (8 cols) */}
-        <div className="space-y-5 lg:col-span-8">
+        <div className={`space-y-5 lg:col-span-8 ${mobileTab === 'stage' ? 'block' : 'hidden lg:block'}`}>
           {/* Always-mounted remote audio player so incoming streams play on ANY tab */}
           {mode !== 'bridge' && (
             <RemoteStreamPlayer stream={remoteStream} volumePercent={bridgeBoost} showVideoStage={false} />
@@ -797,9 +798,9 @@ export function App() {
         </div>
 
         {/* Right Sidebar: Shared Queue + Chat (4 cols) */}
-        <div className="flex flex-col gap-5 lg:col-span-4">
+        <div className={`flex flex-col gap-5 lg:col-span-4 ${mobileTab === 'stage' ? 'hidden lg:flex' : 'flex'}`}>
           {/* Shared Queue */}
-          <div className="glass-panel rounded-3xl p-4 flex flex-col max-h-80">
+          <div className={`glass-panel rounded-3xl p-4 flex flex-col max-h-[65vh] lg:max-h-80 ${mobileTab === 'queue' ? 'flex' : 'hidden lg:flex'}`}>
             <div className="flex items-center justify-between mb-3">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                 <ListMusic className="h-4 w-4 text-violet-400" />
@@ -838,7 +839,7 @@ export function App() {
           </div>
 
           {/* Hangout Chat */}
-          <div className="glass-panel flex flex-1 flex-col rounded-3xl p-4 min-h-[300px]">
+          <div className={`glass-panel flex flex-1 flex-col rounded-3xl p-4 min-h-[300px] ${mobileTab === 'chat' ? 'flex' : 'hidden lg:flex'}`}>
             <div className="flex items-center justify-between mb-3">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                 <MessageSquare className="h-4 w-4 text-emerald-400" />
@@ -903,6 +904,37 @@ export function App() {
           </div>
         </div>
       </main>
+
+      {/* Mobile Liquid-Glass Bottom Navigation */}
+      <nav className="glass-pill fixed bottom-3 inset-x-3 z-40 flex items-center gap-1 rounded-2xl p-1.5 lg:hidden">
+        <button
+          onClick={() => setMobileTab('stage')}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold transition ${
+            mobileTab === 'stage' ? 'cta-violet text-white' : 'text-zinc-400'
+          }`}
+        >
+          <Music2 className="h-4 w-4" />
+          Stage
+        </button>
+        <button
+          onClick={() => setMobileTab('queue')}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold transition ${
+            mobileTab === 'queue' ? 'cta-violet text-white' : 'text-zinc-400'
+          }`}
+        >
+          <ListMusic className="h-4 w-4" />
+          Queue ({queue.length})
+        </button>
+        <button
+          onClick={() => setMobileTab('chat')}
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold transition ${
+            mobileTab === 'chat' ? 'cta-violet text-white' : 'text-zinc-400'
+          }`}
+        >
+          <MessageSquare className="h-4 w-4" />
+          Chat ({peerCount + 1})
+        </button>
+      </nav>
 
       <AudioFixModal open={fixModalOpen} onClose={() => setFixModalOpen(false)} />
     </div>
