@@ -1,207 +1,192 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Peer from 'peerjs';
-import type { DataConnection, MediaConnection } from 'peerjs';
+import { joinRoom } from 'trystero';
+import type { Room } from 'trystero';
 import type { SyncMessage } from '../types';
 
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-];
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
+  ],
+};
 
 interface UseSyncPeerOptions {
   roomCode: string | null;
-  isHost: boolean;
   onMessage: (msg: SyncMessage, peerId: string) => void;
   onPeerConnected?: (peerId: string) => void;
 }
 
-export function useSyncPeer({ roomCode, isHost, onMessage, onPeerConnected }: UseSyncPeerOptions) {
+export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPeerOptions) {
   const [status, setStatus] = useState<'idle' | 'connecting' | 'waiting' | 'connected' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [peerCount, setPeerCount] = useState(0);
-  const [remoteAudioStream, setRemoteAudioStream] = useState<MediaStream | null>(null);
-  const [isBroadcastingAudio, setIsBroadcastingAudio] = useState(false);
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [isBroadcasting, setIsBroadcasting] = useState(false);
 
-  const peerRef = useRef<Peer | null>(null);
-  const connsRef = useRef<Map<string, DataConnection>>(new Map());
-  const mediaCallsRef = useRef<Map<string, MediaConnection>>(new Map());
+  const roomRef = useRef<Room | null>(null);
+  const sendActionRef = useRef<((data: SyncMessage, targetPeerId?: string) => void) | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const peersRef = useRef<Set<string>>(new Set());
+
   const onMessageRef = useRef(onMessage);
   const onPeerConnectedRef = useRef(onPeerConnected);
-
   onMessageRef.current = onMessage;
   onPeerConnectedRef.current = onPeerConnected;
 
-  const sendMessage = useCallback((msg: SyncMessage) => {
-    for (const conn of connsRef.current.values()) {
-      if (conn.open) {
-        conn.send(msg);
-      }
+  const sendMessage = useCallback((msg: SyncMessage, targetPeerId?: string) => {
+    if (!sendActionRef.current) return;
+    try {
+      sendActionRef.current(msg, targetPeerId);
+    } catch {
+      // Ignore transient send errors during disconnect
     }
   }, []);
 
-  const attachDataConnection = useCallback((conn: DataConnection) => {
-    conn.on('open', () => {
-      connsRef.current.set(conn.peer, conn);
-      setPeerCount(connsRef.current.size);
-      setStatus('connected');
-      setErrorMsg(null);
-      onPeerConnectedRef.current?.(conn.peer);
+  useEffect(() => {
+    if (!roomCode) {
+      setStatus('idle');
+      setPeerCount(0);
+      setLatencyMs(null);
+      setRemoteStream(null);
+      setIsBroadcasting(false);
+      return;
+    }
 
-      // If we are currently broadcasting audio, call the newly joined peer too
-      if (localStreamRef.current && peerRef.current) {
-        const call = peerRef.current.call(conn.peer, localStreamRef.current);
-        if (call) {
-          mediaCallsRef.current.set(conn.peer, call);
-        }
-      }
-    });
+    setStatus('waiting');
+    setErrorMsg(null);
+    peersRef.current.clear();
 
-    conn.on('data', (raw) => {
-      const msg = raw as SyncMessage;
+    let room: Room;
+    try {
+      room = joinRoom(
+        {
+          appId: 'syncwave-hangout-v2',
+          rtcConfig: RTC_CONFIG,
+        },
+        `room-${roomCode.toLowerCase()}`
+      );
+    } catch (err) {
+      setStatus('error');
+      setErrorMsg(err instanceof Error ? err.message : 'Could not join P2P room');
+      return;
+    }
+
+    roomRef.current = room;
+
+    const syncAction = room.makeAction<SyncMessage>('sync');
+    sendActionRef.current = (data, targetPeerId) => {
+      syncAction.send(data, targetPeerId ? { target: targetPeerId } : undefined).catch(() => {});
+    };
+
+    syncAction.onMessage((msg, { peerId }) => {
       if (msg.type === 'PING') {
-        if (conn.open) conn.send({ type: 'PONG', sentAt: msg.sentAt } satisfies SyncMessage);
+        syncAction.send({ type: 'PONG', sentAt: msg.sentAt }, { target: peerId }).catch(() => {});
         return;
       }
       if (msg.type === 'PONG') {
         setLatencyMs(Math.max(1, Math.round((Date.now() - msg.sentAt) / 2)));
         return;
       }
-      onMessageRef.current(msg, conn.peer);
+      onMessageRef.current(msg, peerId);
     });
 
-    const handleDisconnect = () => {
-      connsRef.current.delete(conn.peer);
-      setPeerCount(connsRef.current.size);
-      if (connsRef.current.size === 0) {
+    room.onPeerJoin(({ peerId }) => {
+      peersRef.current.add(peerId);
+      setPeerCount(peersRef.current.size);
+      setStatus('connected');
+      setErrorMsg(null);
+      onPeerConnectedRef.current?.(peerId);
+
+      if (localStreamRef.current) {
+        try {
+          room.addStream(localStreamRef.current, { target: peerId });
+        } catch {
+          // Stream may already be attached
+        }
+      }
+    });
+
+    room.onPeerLeave(({ peerId }) => {
+      peersRef.current.delete(peerId);
+      const count = peersRef.current.size;
+      setPeerCount(count);
+      if (count === 0) {
         setStatus('waiting');
         setLatencyMs(null);
-      }
-    };
-
-    conn.on('close', handleDisconnect);
-    conn.on('error', handleDisconnect);
-  }, []);
-
-  useEffect(() => {
-    if (!roomCode) {
-      setStatus('idle');
-      return;
-    }
-
-    let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    const hostPeerId = `syncwave-room-${roomCode.toLowerCase()}`;
-
-    setStatus('connecting');
-    setErrorMsg(null);
-
-    const peer = isHost
-      ? new Peer(hostPeerId, { config: { iceServers: ICE_SERVERS } })
-      : new Peer({ config: { iceServers: ICE_SERVERS } });
-
-    peerRef.current = peer;
-
-    peer.on('open', () => {
-      if (cancelled) return;
-      if (isHost) {
-        setStatus('waiting');
-      } else {
-        const conn = peer.connect(hostPeerId, { reliable: true });
-        attachDataConnection(conn);
+        setRemoteStream(null);
       }
     });
 
-    peer.on('connection', (conn) => {
-      if (cancelled) return;
-      attachDataConnection(conn);
-    });
-
-    peer.on('call', (call) => {
-      if (cancelled) return;
-      call.answer(); // Receive-only for listener
-      call.on('stream', (stream) => {
-        setRemoteAudioStream(stream);
-      });
-      call.on('close', () => {
-        setRemoteAudioStream(null);
-      });
-    });
-
-    peer.on('error', (err) => {
-      if (cancelled) return;
-      if (!isHost && err.type === 'peer-unavailable') {
-        setStatus('connecting');
-        setErrorMsg('Waiting for host room to come online...');
-        retryTimer = setTimeout(() => {
-          if (!cancelled && peerRef.current && !peerRef.current.destroyed) {
-            const conn = peerRef.current.connect(hostPeerId, { reliable: true });
-            attachDataConnection(conn);
-          }
-        }, 2000);
-        return;
-      }
-      if (err.type === 'unavailable-id') {
-        setErrorMsg('Room code already active. Try joining instead or create a new code.');
-      } else {
-        setErrorMsg(err.message || 'Connection error');
-      }
-      setStatus('error');
+    room.onPeerStream((stream) => {
+      setRemoteStream(stream);
     });
 
     const pingInterval = setInterval(() => {
-      if (connsRef.current.size > 0) {
-        sendMessage({ type: 'PING', sentAt: Date.now() });
+      if (peersRef.current.size > 0) {
+        syncAction.send({ type: 'PING', sentAt: Date.now() }).catch(() => {});
       }
     }, 4000);
 
     return () => {
-      cancelled = true;
-      if (retryTimer) clearTimeout(retryTimer);
       clearInterval(pingInterval);
-      for (const call of mediaCallsRef.current.values()) call.close();
-      mediaCallsRef.current.clear();
-      for (const conn of connsRef.current.values()) conn.close();
-      connsRef.current.clear();
       if (localStreamRef.current) {
+        try {
+          room.removeStream(localStreamRef.current);
+        } catch {
+          // ignore
+        }
         localStreamRef.current.getTracks().forEach((t) => t.stop());
         localStreamRef.current = null;
       }
-      peer.destroy();
-      peerRef.current = null;
+      room.leave();
+      roomRef.current = null;
+      sendActionRef.current = null;
+      peersRef.current.clear();
       setPeerCount(0);
       setLatencyMs(null);
-      setRemoteAudioStream(null);
-      setIsBroadcastingAudio(false);
+      setRemoteStream(null);
+      setIsBroadcasting(false);
     };
-  }, [roomCode, isHost, attachDataConnection, sendMessage]);
+  }, [roomCode]);
 
-  const startAudioStream = useCallback((stream: MediaStream, label?: string) => {
-    localStreamRef.current = stream;
-    setIsBroadcastingAudio(true);
-    if (peerRef.current) {
-      for (const peerId of connsRef.current.keys()) {
-        const existing = mediaCallsRef.current.get(peerId);
-        if (existing) existing.close();
-        const call = peerRef.current.call(peerId, stream);
-        if (call) mediaCallsRef.current.set(peerId, call);
+  const startMediaStream = useCallback(
+    (stream: MediaStream, label?: string) => {
+      if (roomRef.current && localStreamRef.current) {
+        try {
+          roomRef.current.removeStream(localStreamRef.current);
+        } catch {
+          // ignore
+        }
+        localStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+
+      localStreamRef.current = stream;
+      setIsBroadcasting(true);
+
+      if (roomRef.current) {
+        roomRef.current.addStream(stream);
+      }
+      sendMessage({ type: 'STREAM_STATUS', active: true, label });
+    },
+    [sendMessage]
+  );
+
+  const stopMediaStream = useCallback(() => {
+    if (roomRef.current && localStreamRef.current) {
+      try {
+        roomRef.current.removeStream(localStreamRef.current);
+      } catch {
+        // ignore
       }
     }
-    sendMessage({ type: 'STREAM_STATUS', active: true, label });
-  }, [sendMessage]);
-
-  const stopAudioStream = useCallback(() => {
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
-    for (const call of mediaCallsRef.current.values()) {
-      call.close();
-    }
-    mediaCallsRef.current.clear();
-    setIsBroadcastingAudio(false);
+    setIsBroadcasting(false);
     sendMessage({ type: 'STREAM_STATUS', active: false });
   }, [sendMessage]);
 
@@ -210,10 +195,10 @@ export function useSyncPeer({ roomCode, isHost, onMessage, onPeerConnected }: Us
     errorMsg,
     latencyMs,
     peerCount,
-    remoteAudioStream,
-    isBroadcastingAudio,
+    remoteStream,
+    isBroadcasting,
     sendMessage,
-    startAudioStream,
-    stopAudioStream,
+    startMediaStream,
+    stopMediaStream,
   };
 }

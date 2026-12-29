@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { AudioFixModal } from './components/AudioFixModal';
 import { LiveAudioBridge } from './components/LiveAudioBridge';
+import { RemoteStreamPlayer } from './components/RemoteStreamPlayer';
 import { YouTubeSyncPlayer } from './components/YouTubeSyncPlayer';
 import { useSyncPeer } from './hooks/useSyncPeer';
 import type { ChatMessage, PlaybackState, SyncMessage, Track } from './types';
@@ -44,15 +45,44 @@ const INITIAL_PLAYBACK: PlaybackState = {
   updatedAt: Date.now(),
 };
 
+interface SavedSession {
+  roomCode: string;
+  playback?: PlaybackState;
+  queue?: Track[];
+  mode?: 'sync' | 'bridge';
+}
+
+function loadInitialRoom(): SavedSession | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const urlRoom = params.get('room')?.trim().toUpperCase();
+    const raw = sessionStorage.getItem('syncwave_session');
+    const saved = raw ? (JSON.parse(raw) as SavedSession) : null;
+
+    if (urlRoom) {
+      if (saved && saved.roomCode === urlRoom) return saved;
+      return { roomCode: urlRoom };
+    }
+    if (saved?.roomCode) {
+      window.history.replaceState(null, '', `/?room=${saved.roomCode}`);
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
 export function App() {
+  const initialSession = useRef<SavedSession | null>(loadInitialRoom()).current;
+
   const [displayName, setDisplayName] = useState(() => localStorage.getItem('syncwave_name') || '');
-  const [roomCode, setRoomCode] = useState<string | null>(null);
-  const [isHost, setIsHost] = useState(false);
+  const [roomCode, setRoomCode] = useState<string | null>(() => initialSession?.roomCode ?? null);
   const [joinInput, setJoinInput] = useState('');
 
-  const [mode, setMode] = useState<'sync' | 'bridge'>('sync');
-  const [playback, setPlayback] = useState<PlaybackState>(INITIAL_PLAYBACK);
-  const [queue, setQueue] = useState<Track[]>([]);
+  const [mode, setMode] = useState<'sync' | 'bridge'>(() => initialSession?.mode ?? 'sync');
+  const [playback, setPlayback] = useState<PlaybackState>(() => initialSession?.playback ?? INITIAL_PLAYBACK);
+  const [queue, setQueue] = useState<Track[]>(() => initialSession?.queue ?? []);
   const [volume, setVolume] = useState(85);
   const [bridgeBoost, setBridgeBoost] = useState(120);
 
@@ -71,14 +101,19 @@ export function App() {
   playbackRef.current = playback;
   queueRef.current = queue;
 
-  // Auto-read ?room= from URL on load
+  // Persist room session across page reloads
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const roomParam = params.get('room');
-    if (roomParam) {
-      setJoinInput(roomParam.toUpperCase());
+    if (roomCode) {
+      const url = `/?room=${roomCode}`;
+      if (window.location.search !== `?room=${roomCode}`) {
+        window.history.replaceState(null, '', url);
+      }
+      sessionStorage.setItem(
+        'syncwave_session',
+        JSON.stringify({ roomCode, playback, queue, mode })
+      );
     }
-  }, []);
+  }, [roomCode, playback, queue, mode]);
 
   useEffect(() => {
     if (displayName) localStorage.setItem('syncwave_name', displayName);
@@ -95,8 +130,16 @@ export function App() {
     (msg: SyncMessage) => {
       switch (msg.type) {
         case 'SYNC_STATE':
-          setPlayback(msg.playback);
-          setQueue(msg.queue);
+          // Only adopt incoming state if it's newer or we don't have a track yet
+          if (msg.playback.currentTrack || msg.queue.length > 0) {
+            setPlayback((prev) => {
+              if (!prev.currentTrack || msg.playback.updatedAt >= prev.updatedAt) {
+                return msg.playback;
+              }
+              return prev;
+            });
+            setQueue((prev) => (prev.length === 0 ? msg.queue : msg.queue));
+          }
           break;
         case 'PLAY':
           setPlayback((prev) => ({
@@ -136,46 +179,51 @@ export function App() {
           setMessages((prev) => [...prev.slice(-80), msg.message]);
           break;
         case 'STREAM_STATUS':
-          appendSystemMsg(msg.active ? `Live audio stream started (${msg.label || 'Audio'})` : 'Live audio stream ended');
+          appendSystemMsg(msg.active ? `Live stream started (${msg.label || 'Audio'})` : 'Live stream ended');
           break;
       }
     },
     [appendSystemMsg]
   );
 
-  const sendStateRef = useRef<(msg: SyncMessage) => void>(() => {});
+  const sendStateRef = useRef<(msg: SyncMessage, targetPeerId?: string) => void>(() => {});
 
-  const handlePeerConnected = useCallback(() => {
-    appendSystemMsg('Friend connected via P2P!');
-    if (isHost) {
-      sendStateRef.current({
-        type: 'SYNC_STATE',
-        playback: playbackRef.current,
-        queue: queueRef.current,
-      });
-    }
-  }, [appendSystemMsg, isHost]);
+  const handlePeerConnected = useCallback(
+    (peerId: string) => {
+      appendSystemMsg('Friend connected via P2P!');
+      if (playbackRef.current.currentTrack || queueRef.current.length > 0) {
+        sendStateRef.current(
+          {
+            type: 'SYNC_STATE',
+            playback: playbackRef.current,
+            queue: queueRef.current,
+          },
+          peerId
+        );
+      }
+    },
+    [appendSystemMsg]
+  );
 
   const {
     status,
     errorMsg,
     latencyMs,
     peerCount,
-    remoteAudioStream,
-    isBroadcastingAudio,
+    remoteStream,
+    isBroadcasting,
     sendMessage,
-    startAudioStream,
-    stopAudioStream,
+    startMediaStream,
+    stopMediaStream,
   } = useSyncPeer({
     roomCode,
-    isHost,
     onMessage: handlePeerMessage,
     onPeerConnected: handlePeerConnected,
   });
 
   sendStateRef.current = sendMessage;
 
-  // Receive live tab audio from the SyncWave Chrome Extension (zero screen-share popup)
+  // Receive live tab audio from the SyncWave Chrome Extension
   useEffect(() => {
     let extPc: RTCPeerConnection | null = null;
 
@@ -196,7 +244,7 @@ export function App() {
         extPc.ontrack = (e) => {
           const stream = e.streams[0] || new MediaStream([e.track]);
           setMode('bridge');
-          startAudioStream(stream, data.tabTitle || 'Chrome Tab Audio');
+          startMediaStream(stream, data.tabTitle || 'Chrome Tab Audio');
           appendSystemMsg(`Streaming "${data.tabTitle || 'Music Tab'}" live via Chrome Extension!`);
         };
 
@@ -211,7 +259,7 @@ export function App() {
           extPc.close();
           extPc = null;
         }
-        stopAudioStream();
+        stopMediaStream();
       }
     };
 
@@ -220,27 +268,27 @@ export function App() {
       window.removeEventListener('message', onMessage);
       if (extPc) extPc.close();
     };
-  }, [startAudioStream, stopAudioStream, appendSystemMsg]);
+  }, [startMediaStream, stopMediaStream, appendSystemMsg]);
 
   const createRoom = () => {
     const code = generateRoomCode();
-    setIsHost(true);
     setRoomCode(code);
     setMessages([]);
-    appendSystemMsg(`Room ${code} created. Share the invite link with your friend!`);
+    appendSystemMsg(`Room ${code} ready. Share the invite link with your friend!`);
   };
 
   const joinRoom = () => {
     const clean = joinInput.trim().toUpperCase();
     if (!clean) return;
-    setIsHost(false);
     setRoomCode(clean);
     setMessages([]);
-    appendSystemMsg(`Joining room ${clean}...`);
+    appendSystemMsg(`Connecting to room ${clean}...`);
   };
 
   const leaveRoom = () => {
-    stopAudioStream();
+    stopMediaStream();
+    sessionStorage.removeItem('syncwave_session');
+    window.history.replaceState(null, '', '/');
     setRoomCode(null);
     setPlayback(INITIAL_PLAYBACK);
     setQueue([]);
@@ -257,7 +305,7 @@ export function App() {
 
   const playTrackNow = (track: Track) => {
     const now = Date.now();
-    const tagged = { ...track, addedBy: displayName || (isHost ? 'Host' : 'Friend') };
+    const tagged = { ...track, addedBy: displayName || 'Friend' };
     setPlayback({
       currentTrack: tagged,
       isPlaying: true,
@@ -268,7 +316,7 @@ export function App() {
   };
 
   const addToQueue = (track: Track) => {
-    const tagged = { ...track, id: crypto.randomUUID(), addedBy: displayName || (isHost ? 'Host' : 'Friend') };
+    const tagged = { ...track, id: crypto.randomUUID(), addedBy: displayName || 'Friend' };
     const nextQueue = [...queue, tagged];
     setQueue(nextQueue);
     sendMessage({ type: 'QUEUE_UPDATE', queue: nextQueue });
@@ -310,7 +358,7 @@ export function App() {
       playback: playbackRef.current,
       queue: queueRef.current,
     });
-    appendSystemMsg('Synced playback state with friend.');
+    appendSystemMsg('Synced playback state with room.');
   };
 
   const handleSearchOrPaste = async (e: React.FormEvent) => {
@@ -342,12 +390,11 @@ export function App() {
 
       setSearchResults(mapped);
       if (isSpotify && mapped.length > 1) {
-        // Automatically queue Spotify playlists/albums for convenience
         const nextQueue = [...queue, ...mapped.slice(1)];
         setQueue(nextQueue);
         sendMessage({ type: 'QUEUE_UPDATE', queue: nextQueue });
         playTrackNow(mapped[0]);
-        appendSystemMsg(`Loaded ${mapped.length} tracks from Spotify!`);
+        appendSystemMsg(`Queued ${mapped.length} tracks from Spotify.`);
       }
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : 'Search failed');
@@ -361,7 +408,7 @@ export function App() {
     if (!clean) return;
     const msg: ChatMessage = {
       id: crypto.randomUUID(),
-      sender: displayName || (isHost ? 'Host' : 'Friend'),
+      sender: displayName || 'Friend',
       text: clean,
       timestamp: Date.now(),
       type,
@@ -374,55 +421,55 @@ export function App() {
   // ---------------- LOBBY VIEW ----------------
   if (!roomCode) {
     return (
-      <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center p-4 relative overflow-hidden">
-        <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 h-96 w-[42rem] rounded-full bg-violet-600/15 blur-3xl" />
+      <div className="relative min-h-screen flex flex-col items-center justify-center p-4 overflow-hidden">
+        <div className="studio-swirl" />
 
-        <div className="relative w-full max-w-md rounded-3xl border border-zinc-800/90 bg-zinc-900/80 p-7 shadow-2xl backdrop-blur-xl space-y-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-violet-600 text-white shadow-lg shadow-violet-600/30">
+        <div className="glass-panel relative z-10 w-full max-w-md rounded-3xl p-7 space-y-6">
+          <div className="flex items-center gap-3.5">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl cta-violet text-white">
               <Disc3 className="h-6 w-6" />
             </div>
             <div>
               <h1 className="text-xl font-bold tracking-tight text-white">SyncWave</h1>
-              <p className="text-xs text-zinc-400">Listen together without Google Meet killing your audio</p>
+              <p className="text-xs text-zinc-400">Private stereo listening room alongside Google Meet</p>
             </div>
           </div>
 
           <div className="flex flex-wrap gap-2 text-[11px]">
-            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
-              Zero Screen Share Needed
+            <span className="glass-pill rounded-full px-3 py-1 text-emerald-300">
+              Meet-Safe Audio
             </span>
-            <span className="rounded-full border border-violet-500/30 bg-violet-500/10 px-2.5 py-1 text-violet-300">
-              YouTube + Spotify Links
+            <span className="glass-pill rounded-full px-3 py-1 text-violet-300">
+              YouTube + Spotify
             </span>
-            <span className="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-300">
-              P2P Low-Latency
+            <span className="glass-pill rounded-full px-3 py-1 text-zinc-300">
+              Reload-Safe Rooms
             </span>
           </div>
 
-          <div className="space-y-3">
-            <label className="block text-xs font-medium text-zinc-400">Your Name</label>
+          <div className="space-y-2">
+            <label className="block text-xs font-medium text-zinc-400">Display Name</label>
             <input
               type="text"
               placeholder="e.g., Alex"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-violet-500"
+              className="w-full rounded-xl border border-white/10 bg-black/40 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-violet-500"
             />
           </div>
 
           <button
             onClick={createRoom}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-600/25 transition hover:bg-violet-500"
+            className="cta-violet flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm font-semibold text-white transition"
           >
             <Sparkles className="h-4 w-4" />
             Create Listening Room
           </button>
 
           <div className="relative flex items-center py-1">
-            <div className="flex-grow border-t border-zinc-800" />
-            <span className="mx-3 text-[11px] uppercase tracking-wider text-zinc-500">or join friend</span>
-            <div className="flex-grow border-t border-zinc-800" />
+            <div className="flex-grow border-t border-white/10" />
+            <span className="mx-3 text-[11px] uppercase tracking-wider text-zinc-500">or join with code</span>
+            <div className="flex-grow border-t border-white/10" />
           </div>
 
           <div className="flex gap-2">
@@ -431,12 +478,12 @@ export function App() {
               placeholder="Room Code (e.g. A7K9P2)"
               value={joinInput}
               onChange={(e) => setJoinInput(e.target.value.toUpperCase())}
-              className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm uppercase tracking-wider text-zinc-100 outline-none focus:border-violet-500"
+              className="flex-1 rounded-xl border border-white/10 bg-black/40 px-3.5 py-2.5 text-sm uppercase tracking-wider text-zinc-100 outline-none focus:border-violet-500"
             />
             <button
               onClick={joinRoom}
               disabled={!joinInput.trim()}
-              className="rounded-xl border border-zinc-700 bg-zinc-800 px-5 py-2.5 text-sm font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
+              className="rounded-xl border border-white/15 bg-white/5 px-5 py-2.5 text-sm font-medium text-zinc-100 hover:bg-white/10 disabled:opacity-40"
             >
               Join
             </button>
@@ -458,18 +505,20 @@ export function App() {
 
   // ---------------- ROOM VIEW ----------------
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+    <div className="relative min-h-screen text-zinc-100 flex flex-col">
+      <div className="studio-swirl" />
+
+      {/* Floating Liquid-Glass Topbar */}
+      <header className="sticky top-3 z-30 mx-auto w-[95%] max-w-7xl">
+        <div className="glass-pill flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-600 text-white">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl cta-violet text-white">
               <Disc3 className="h-5 w-5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="font-bold tracking-tight">SyncWave</span>
-                <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-xs text-violet-300">
+                <span className="font-bold tracking-tight text-white">SyncWave</span>
+                <span className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-xs text-violet-300">
                   {roomCode}
                 </span>
               </div>
@@ -485,9 +534,9 @@ export function App() {
                 />
                 <span>
                   {status === 'connected'
-                    ? `P2P Connected (${peerCount + 1} in room${latencyMs ? ` · ${latencyMs}ms` : ''})`
+                    ? `P2P Live · ${peerCount + 1} in room${latencyMs ? ` · ${latencyMs}ms` : ''}`
                     : status === 'waiting'
-                    ? 'Waiting for friend to join...'
+                    ? 'Room ready · Waiting for friend'
                     : errorMsg || 'Connecting...'}
                 </span>
               </div>
@@ -497,10 +546,10 @@ export function App() {
           <div className="flex items-center gap-2">
             <button
               onClick={copyInviteLink}
-              className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/10"
             >
               {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Copied Link!' : 'Invite Friend'}
+              {copied ? 'Copied!' : 'Invite Friend'}
             </button>
 
             <button
@@ -513,7 +562,7 @@ export function App() {
 
             <button
               onClick={leaveRoom}
-              className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+              className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/15"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Leave</span>
@@ -522,29 +571,34 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-6 p-4 lg:grid-cols-12">
+      {/* Main Bento Grid */}
+      <main className="relative z-10 mx-auto mt-4 grid w-full max-w-7xl flex-1 grid-cols-1 gap-5 px-4 pb-8 lg:grid-cols-12">
         {/* Left Stage (8 cols) */}
         <div className="space-y-5 lg:col-span-8">
-          {/* Mode Switcher */}
-          <div className="flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-1.5">
+          {/* Always-mounted remote audio player so incoming streams play on ANY tab */}
+          {mode !== 'bridge' && (
+            <RemoteStreamPlayer stream={remoteStream} volumePercent={bridgeBoost} showVideoStage={false} />
+          )}
+
+          {/* Segmented Mode Pill */}
+          <div className="glass-pill flex items-center gap-1.5 rounded-2xl p-1.5">
             <button
               onClick={() => setMode('sync')}
               className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-2 text-xs font-semibold transition ${
-                mode === 'sync' ? 'bg-violet-600 text-white shadow' : 'text-zinc-400 hover:text-zinc-200'
+                mode === 'sync' ? 'cta-violet text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
               <Music2 className="h-4 w-4" />
-              YouTube &amp; Spotify Sync (Zero Screen Share)
+              YouTube &amp; Spotify Sync
             </button>
             <button
               onClick={() => setMode('bridge')}
               className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-2 text-xs font-semibold transition ${
-                mode === 'bridge' ? 'bg-violet-600 text-white shadow' : 'text-zinc-400 hover:text-zinc-200'
+                mode === 'bridge' ? 'cta-violet text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
               <Radio className="h-4 w-4" />
-              Live Audio Bridge (48kHz Stream)
+              Live Stream Stage {remoteStream ? '●' : ''}
             </button>
           </div>
 
@@ -559,7 +613,7 @@ export function App() {
               />
 
               {/* Playback & Volume Bar */}
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/70 px-4 py-3">
+              <div className="glass-panel flex flex-wrap items-center justify-between gap-4 rounded-2xl px-4 py-3">
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-semibold text-zinc-100">
                     {playback.currentTrack ? playback.currentTrack.title : 'Ready to play'}
@@ -589,7 +643,7 @@ export function App() {
                   <button
                     onClick={handleForceResync}
                     title="Force re-sync with friend"
-                    className="flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                    className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/10"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     Sync
@@ -598,7 +652,7 @@ export function App() {
                   <button
                     onClick={playNextInQueue}
                     disabled={queue.length === 0}
-                    className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-40"
+                    className="flex items-center gap-1.5 rounded-xl cta-violet px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
                   >
                     <SkipForward className="h-3.5 w-3.5" />
                     Next
@@ -609,13 +663,13 @@ export function App() {
           ) : (
             <div className="space-y-4">
               <LiveAudioBridge
-                remoteAudioStream={remoteAudioStream}
-                isBroadcastingAudio={isBroadcastingAudio}
+                remoteStream={remoteStream}
+                isBroadcasting={isBroadcasting}
                 volumeBoost={bridgeBoost}
-                onStartStream={startAudioStream}
-                onStopStream={stopAudioStream}
+                onStartStream={startMediaStream}
+                onStopStream={stopMediaStream}
               />
-              <div className="flex items-center justify-between rounded-2xl border border-zinc-800 bg-zinc-900/70 px-4 py-3">
+              <div className="glass-panel flex items-center justify-between rounded-2xl px-4 py-3">
                 <span className="flex items-center gap-2 text-xs font-medium text-zinc-300">
                   <Headphones className="h-4 w-4 text-violet-400" />
                   Listener Volume Boost (0% – 200%)
@@ -636,7 +690,7 @@ export function App() {
           )}
 
           {/* Unified Search / Link Bar */}
-          <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+          <div className="glass-panel rounded-3xl p-4 space-y-4">
             <form onSubmit={handleSearchOrPaste} className="flex gap-2">
               <div className="relative flex-1">
                 <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
@@ -645,13 +699,13 @@ export function App() {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search YouTube, or paste a YouTube / Spotify track or playlist link..."
-                  className="w-full rounded-xl border border-zinc-800 bg-zinc-950 py-2.5 pl-10 pr-3 text-sm text-zinc-100 outline-none focus:border-violet-500"
+                  className="w-full rounded-xl border border-white/10 bg-black/40 py-2.5 pl-10 pr-3 text-sm text-zinc-100 outline-none focus:border-violet-500"
                 />
               </div>
               <button
                 type="submit"
                 disabled={searching || !searchQuery.trim()}
-                className="flex items-center gap-1.5 rounded-xl bg-violet-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+                className="flex items-center gap-1.5 rounded-xl cta-violet px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
               >
                 <Link2 className="h-4 w-4" />
                 {searching ? 'Loading...' : 'Add / Search'}
@@ -665,16 +719,16 @@ export function App() {
             )}
 
             {searchResults.length > 0 && (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {searchResults.map((track) => (
                   <div
                     key={track.id}
-                    className="flex items-center gap-3 rounded-xl border border-zinc-800/80 bg-zinc-950/70 p-2.5 hover:border-zinc-700"
+                    className="flex items-center gap-3 rounded-2xl border border-white/10 bg-black/35 p-2.5 hover:border-white/20"
                   >
                     <img
                       src={track.thumbnail}
                       alt={track.title}
-                      className="h-12 w-16 shrink-0 rounded-lg object-cover bg-zinc-900"
+                      className="h-12 w-16 shrink-0 rounded-xl object-cover bg-zinc-900"
                     />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-medium text-zinc-100">{track.title}</p>
@@ -686,14 +740,14 @@ export function App() {
                       <button
                         onClick={() => playTrackNow(track)}
                         title="Play now"
-                        className="rounded-lg bg-violet-600/20 p-1.5 text-violet-300 hover:bg-violet-600 hover:text-white"
+                        className="rounded-lg bg-violet-600/25 p-1.5 text-violet-300 hover:bg-violet-600 hover:text-white"
                       >
                         <Play className="h-3.5 w-3.5 fill-current" />
                       </button>
                       <button
                         onClick={() => addToQueue(track)}
                         title="Add to queue"
-                        className="rounded-lg bg-zinc-800 p-1.5 text-zinc-300 hover:bg-zinc-700"
+                        className="rounded-lg bg-white/5 p-1.5 text-zinc-300 hover:bg-white/15"
                       >
                         <Plus className="h-3.5 w-3.5" />
                       </button>
@@ -708,35 +762,35 @@ export function App() {
         {/* Right Sidebar: Shared Queue + Chat (4 cols) */}
         <div className="flex flex-col gap-5 lg:col-span-4">
           {/* Shared Queue */}
-          <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 flex flex-col max-h-80">
+          <div className="glass-panel rounded-3xl p-4 flex flex-col max-h-80">
             <div className="flex items-center justify-between mb-3">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                 <ListMusic className="h-4 w-4 text-violet-400" />
                 Shared Queue
               </h2>
-              <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">{queue.length}</span>
+              <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-zinc-300">{queue.length}</span>
             </div>
 
             {queue.length === 0 ? (
-              <p className="py-6 text-center text-xs text-zinc-500">Queue is empty. Add songs from the search bar!</p>
+              <p className="py-6 text-center text-xs text-zinc-500">Queue is empty. Add songs from the search bar.</p>
             ) : (
               <div className="space-y-2 overflow-y-auto pr-1">
                 {queue.map((t, idx) => (
                   <div
                     key={t.id}
-                    className="flex items-center gap-2.5 rounded-xl border border-zinc-800/70 bg-zinc-950/60 p-2"
+                    className="flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/35 p-2"
                   >
                     <span className="w-4 text-center font-mono text-[11px] text-zinc-500">{idx + 1}</span>
-                    <img src={t.thumbnail} alt="" className="h-9 w-12 shrink-0 rounded object-cover" />
+                    <img src={t.thumbnail} alt="" className="h-9 w-12 shrink-0 rounded-lg object-cover" />
                     <div className="min-w-0 flex-1 cursor-pointer" onClick={() => playTrackNow(t)}>
                       <p className="truncate text-xs font-medium text-zinc-200 hover:text-violet-300">{t.title}</p>
                       <p className="truncate text-[10px] text-zinc-500">
-                        {t.duration} · Added by {t.addedBy || 'Friend'}
+                        {t.duration} · {t.addedBy || 'Friend'}
                       </p>
                     </div>
                     <button
                       onClick={() => removeFromQueue(t.id)}
-                      className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-rose-400"
+                      className="rounded p-1 text-zinc-500 hover:bg-white/10 hover:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -747,7 +801,7 @@ export function App() {
           </div>
 
           {/* Hangout Chat */}
-          <div className="flex flex-1 flex-col rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 min-h-[300px]">
+          <div className="glass-panel flex flex-1 flex-col rounded-3xl p-4 min-h-[300px]">
             <div className="flex items-center justify-between mb-3">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
                 <MessageSquare className="h-4 w-4 text-emerald-400" />
@@ -765,7 +819,7 @@ export function App() {
                   {m.type === 'system' ? (
                     <span>{m.text}</span>
                   ) : (
-                    <div className="rounded-xl bg-zinc-950/70 px-3 py-2">
+                    <div className="rounded-xl border border-white/5 bg-black/35 px-3 py-2">
                       <span className="font-semibold text-violet-300">{m.sender}: </span>
                       <span className="text-zinc-200">{m.text}</span>
                     </div>
@@ -780,7 +834,7 @@ export function App() {
                 <button
                   key={emoji}
                   onClick={() => sendChat(emoji, 'reaction')}
-                  className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 py-1 text-sm hover:bg-zinc-800"
+                  className="flex-1 rounded-xl border border-white/10 bg-black/35 py-1 text-sm hover:bg-white/10"
                 >
                   {emoji}
                 </button>
@@ -799,12 +853,12 @@ export function App() {
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 placeholder="Message friend..."
-                className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-violet-500"
+                className="flex-1 rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-violet-500"
               />
               <button
                 type="submit"
                 disabled={!chatInput.trim()}
-                className="rounded-xl bg-violet-600 px-3 py-2 text-white hover:bg-violet-500 disabled:opacity-40"
+                className="rounded-xl cta-violet px-3 py-2 text-white disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
               </button>
