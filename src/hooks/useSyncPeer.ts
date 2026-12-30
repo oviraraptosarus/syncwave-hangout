@@ -15,7 +15,8 @@ const MQTT_BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt',
 ];
 
-const PCM_SAMPLE_RATE = 24000;
+const PCM_SAMPLE_RATE = 22050;
+const PCM_BUFFER_SIZE = 8192; // ~371ms per chunk (~2.7 msgs/sec) for smooth, low-jitter relay
 
 interface RoomEnvelope {
   from: string;
@@ -154,7 +155,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
         ctx.resume().catch(() => {});
       }
       const source = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const proc = ctx.createScriptProcessor(PCM_BUFFER_SIZE, 1, 1);
 
       // Keep ScriptProcessor active without outputting to speakers on host
       const silentGain = ctx.createGain();
@@ -203,7 +204,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
       gain.connect(ctx.destination);
       recvCtxRef.current = ctx;
       recvGainRef.current = gain;
-      recvNextTimeRef.current = ctx.currentTime + 0.08;
+      recvNextTimeRef.current = ctx.currentTime + 0.35;
       setRelayActive(true);
       setMediaTransport('relay');
     }
@@ -233,8 +234,8 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
     src.connect(gain);
 
     const now = ctx.currentTime;
-    if (recvNextTimeRef.current < now || recvNextTimeRef.current > now + 0.6) {
-      recvNextTimeRef.current = now + 0.08;
+    if (recvNextTimeRef.current < now + 0.02 || recvNextTimeRef.current > now + 1.2) {
+      recvNextTimeRef.current = now + 0.35;
     }
     src.start(recvNextTimeRef.current);
     recvNextTimeRef.current += buffer.duration;
