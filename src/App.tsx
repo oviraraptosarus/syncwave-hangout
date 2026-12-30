@@ -213,6 +213,8 @@ export function App() {
     peerCount,
     localStream,
     remoteStream,
+    relayAudioUrl,
+    mediaTransport,
     isBroadcasting,
     sendMessage,
     startMediaStream,
@@ -614,7 +616,13 @@ export function App() {
         <div className={`space-y-5 lg:col-span-8 ${mobileTab === 'stage' ? 'block' : 'hidden lg:block'}`}>
           {/* Always-mounted remote audio player so incoming streams play on ANY tab */}
           {mode !== 'bridge' && (
-            <RemoteStreamPlayer stream={remoteStream} volumePercent={bridgeBoost} showVideoStage={false} />
+            <RemoteStreamPlayer
+              stream={remoteStream}
+              relayAudioUrl={relayAudioUrl}
+              mediaTransport={mediaTransport}
+              volumePercent={bridgeBoost}
+              showVideoStage={false}
+            />
           )}
 
           {/* Segmented Mode Pill */}
@@ -702,6 +710,8 @@ export function App() {
               <LiveAudioBridge
                 localStream={localStream}
                 remoteStream={remoteStream}
+                relayAudioUrl={relayAudioUrl}
+                mediaTransport={mediaTransport}
                 isBroadcasting={isBroadcasting}
                 volumeBoost={bridgeBoost}
                 onStartStream={startMediaStream}

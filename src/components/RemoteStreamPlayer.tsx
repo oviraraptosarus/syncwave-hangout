@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
+import type { MediaTransportState } from '../hooks/useSyncPeer';
 
 interface RemoteStreamPlayerProps {
   stream: MediaStream | null;
+  relayAudioUrl?: string | null;
+  mediaTransport?: MediaTransportState;
   volumePercent: number; // 0..200
   showVideoStage: boolean;
   isLocalPreview?: boolean;
@@ -10,28 +13,51 @@ interface RemoteStreamPlayerProps {
 
 export function RemoteStreamPlayer({
   stream,
+  relayAudioUrl = null,
+  mediaTransport = 'idle',
   volumePercent,
   showVideoStage,
   isLocalPreview = false,
 }: RemoteStreamPlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const relayAudioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const gainNodeRef = useRef<GainNode | null>(null);
   const ctxRef = useRef<AudioContext | null>(null);
 
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [hasVideo, setHasVideo] = useState(false);
 
+  // Play WSS Audio Relay fallback when WebRTC direct P2P is blocked by NAT
+  useEffect(() => {
+    const el = relayAudioRef.current;
+    if (!el || isLocalPreview) return;
+    if (!relayAudioUrl) {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+      return;
+    }
+
+    el.src = relayAudioUrl;
+    el.volume = Math.min(1, Math.max(0, volumePercent / 100));
+    el.play().catch(() => {
+      setAutoplayBlocked(true);
+    });
+  }, [relayAudioUrl, isLocalPreview]);
+
+  // Play direct WebRTC stream (muted when relay fallback is active so it doesn't double-play)
   useEffect(() => {
     if (!stream) {
       setHasVideo(false);
-      setAutoplayBlocked(false);
-      if (audioRef.current) audioRef.current.srcObject = null;
+      if (!relayAudioUrl) setAutoplayBlocked(false);
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.srcObject = null;
+      }
       if (videoRef.current) videoRef.current.srcObject = null;
       ctxRef.current?.close().catch(() => {});
       ctxRef.current = null;
-      gainNodeRef.current = null;
       return;
     }
 
@@ -50,17 +76,16 @@ export function RemoteStreamPlayer({
     syncVideoElement();
     stream.addEventListener('addtrack', syncVideoElement);
 
-    // Only play audio out to speakers when receiving from friend (not local host preview)
     const audioEl = audioRef.current;
     if (!isLocalPreview && audioEl && stream.getAudioTracks().length > 0) {
       audioEl.srcObject = stream;
+      audioEl.muted = Boolean(relayAudioUrl);
       audioEl.volume = Math.min(1, Math.max(0, volumePercent / 100));
       audioEl.play().catch(() => {
         setAutoplayBlocked(true);
       });
     }
 
-    // Visualizer only (never connect to ctx.destination so we avoid dual-output comb filtering!)
     let animId = 0;
     let ctx: AudioContext | null = null;
     if (stream.getAudioTracks().length > 0) {
@@ -105,16 +130,13 @@ export function RemoteStreamPlayer({
         videoRef.current.srcObject = null;
       }
     };
-  }, [stream, isLocalPreview]);
+  }, [stream, isLocalPreview, relayAudioUrl]);
 
   useEffect(() => {
     if (isLocalPreview) return;
-    if (audioRef.current) {
-      audioRef.current.volume = Math.min(1, Math.max(0, volumePercent / 100));
-    }
-    if (gainNodeRef.current) {
-      gainNodeRef.current.gain.value = volumePercent > 100 ? (volumePercent - 100) / 100 : 0;
-    }
+    const vol = Math.min(1, Math.max(0, volumePercent / 100));
+    if (audioRef.current) audioRef.current.volume = vol;
+    if (relayAudioRef.current) relayAudioRef.current.volume = vol;
   }, [volumePercent, isLocalPreview]);
 
   const handleUnlockAudio = async () => {
@@ -122,19 +144,39 @@ export function RemoteStreamPlayer({
     if (ctxRef.current?.state === 'suspended') {
       await ctxRef.current.resume().catch(() => {});
     }
-    if (audioRef.current) {
+    if (audioRef.current && audioRef.current.srcObject) {
       await audioRef.current.play().catch(() => {});
+    }
+    if (relayAudioRef.current && relayAudioRef.current.src) {
+      await relayAudioRef.current.play().catch(() => {});
     }
     if (videoRef.current) {
       await videoRef.current.play().catch(() => {});
     }
   };
 
+  const hasIncoming = Boolean(stream || relayAudioUrl);
+
+  const statusLabel = !hasIncoming
+    ? 'Waiting for incoming stream...'
+    : isLocalPreview
+    ? mediaTransport === 'relay'
+      ? 'Broadcasting via Relay Audio (NAT Bypass)'
+      : mediaTransport === 'p2p'
+      ? 'Broadcasting Direct P2P (Audio + Video)'
+      : 'Broadcasting Live to Room'
+    : mediaTransport === 'relay'
+    ? 'Receiving Friend Audio (Relay Mode)'
+    : mediaTransport === 'p2p'
+    ? 'Receiving Direct P2P Stream'
+    : 'Connecting Friend Stream...';
+
   return (
     <>
       <audio ref={audioRef} autoPlay playsInline className="hidden" />
+      <audio ref={relayAudioRef} autoPlay playsInline className="hidden" />
 
-      {autoplayBlocked && stream && !isLocalPreview && (
+      {autoplayBlocked && hasIncoming && !isLocalPreview && (
         <button
           onClick={handleUnlockAudio}
           className="flex w-full items-center justify-center gap-2 rounded-2xl cta-violet px-4 py-3 text-sm font-semibold text-white transition"
@@ -156,11 +198,7 @@ export function RemoteStreamPlayer({
             <div className="mb-2 flex items-center justify-between text-xs text-zinc-400">
               <span className="flex items-center gap-1.5">
                 <Volume2 className={`h-3.5 w-3.5 ${isLocalPreview ? 'text-emerald-400' : 'text-violet-400'}`} />
-                {stream
-                  ? isLocalPreview
-                    ? 'Broadcasting Live to Room (Audio + Video)'
-                    : 'Receiving Live Friend Stream'
-                  : 'Waiting for incoming stream...'}
+                {statusLabel}
               </span>
               <span className="font-mono text-zinc-300">{volumePercent}%</span>
             </div>

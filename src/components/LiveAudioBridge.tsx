@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Mic, MonitorPlay, MonitorSpeaker, Radio, Square } from 'lucide-react';
+import type { MediaTransportState } from '../hooks/useSyncPeer';
 import { RemoteStreamPlayer } from './RemoteStreamPlayer';
 
 interface LiveAudioBridgeProps {
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
+  relayAudioUrl: string | null;
+  mediaTransport: MediaTransportState;
   isBroadcasting: boolean;
   volumeBoost: number; // 0 to 200
   onStartStream: (stream: MediaStream, label: string) => void;
@@ -14,6 +17,8 @@ interface LiveAudioBridgeProps {
 export function LiveAudioBridge({
   localStream,
   remoteStream,
+  relayAudioUrl,
+  mediaTransport,
   isBroadcasting,
   volumeBoost,
   onStartStream,
@@ -118,10 +123,12 @@ export function LiveAudioBridge({
 
       {/* Incoming Video + Audio Visualizer (or Local Host Broadcast Preview) */}
       <RemoteStreamPlayer
-        stream={remoteStream || localStream}
+        stream={localStream || remoteStream}
+        relayAudioUrl={localStream ? null : relayAudioUrl}
+        mediaTransport={mediaTransport}
         volumePercent={volumeBoost}
         showVideoStage={true}
-        isLocalPreview={!remoteStream && Boolean(localStream)}
+        isLocalPreview={Boolean(localStream)}
       />
 
       {/* Virtual Audio Cable / Stereo Mix (Zero Screen Share) */}
