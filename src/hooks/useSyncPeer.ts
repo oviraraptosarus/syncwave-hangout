@@ -1,21 +1,44 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { joinRoom } from 'trystero';
-import type { Room } from 'trystero';
+import mqtt, { type MqttClient } from 'mqtt';
 import type { SyncMessage } from '../types';
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
+
+const MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+];
+
+interface RoomEnvelope {
+  from: string;
+  to?: string;
+  kind: 'HELLO' | 'HEARTBEAT' | 'BYE' | 'APP' | 'RTC_OFFER' | 'RTC_ANSWER' | 'RTC_ICE';
+  payload?: unknown;
+  sentAt?: number;
+}
 
 interface UseSyncPeerOptions {
   roomCode: string | null;
   onMessage: (msg: SyncMessage, peerId: string) => void;
   onPeerConnected?: (peerId: string) => void;
+}
+
+function tuneOpusSdp(sdp: string): string {
+  return sdp.replace(/a=fmtp:(\d+) (.*)\r?\n/g, (line, pt, params) => {
+    if (!sdp.includes(`a=rtpmap:${pt} opus/48000`)) return line;
+    const cleaned = params
+      .replace(/;?usedtx=\d+/g, '')
+      .replace(/;?stereo=\d+/g, '')
+      .replace(/;?sprop-stereo=\d+/g, '')
+      .replace(/;?maxaveragebitrate=\d+/g, '');
+    return `a=fmtp:${pt} ${cleaned};stereo=1;sprop-stereo=1;maxaveragebitrate=160000;useinbandfec=1;minptime=20\r\n`;
+  });
 }
 
 export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPeerOptions) {
@@ -27,24 +50,85 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [isBroadcasting, setIsBroadcasting] = useState(false);
 
-  const roomRef = useRef<Room | null>(null);
-  const sendActionRef = useRef<((data: SyncMessage, targetPeerId?: string) => void) | null>(null);
+  const selfIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().slice(0, 12)
+      : Math.random().toString(36).slice(2, 14)
+  );
+  const clientRef = useRef<MqttClient | null>(null);
+  const topicRef = useRef<string | null>(null);
+  const peersRef = useRef<Map<string, number>>(new Map());
+  const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
-  const peersRef = useRef<Set<string>>(new Set());
 
   const onMessageRef = useRef(onMessage);
   const onPeerConnectedRef = useRef(onPeerConnected);
   onMessageRef.current = onMessage;
   onPeerConnectedRef.current = onPeerConnected;
 
-  const sendMessage = useCallback((msg: SyncMessage, targetPeerId?: string) => {
-    if (!sendActionRef.current) return;
-    try {
-      sendActionRef.current(msg, targetPeerId);
-    } catch {
-      // Ignore transient send errors during disconnect
-    }
+  const publish = useCallback((env: Omit<RoomEnvelope, 'from'>) => {
+    const client = clientRef.current;
+    const topic = topicRef.current;
+    if (!client || !client.connected || !topic) return;
+    client.publish(topic, JSON.stringify({ ...env, from: selfIdRef.current }), { qos: 0 });
   }, []);
+
+  const sendMessage = useCallback(
+    (msg: SyncMessage, targetPeerId?: string) => {
+      publish({
+        kind: 'APP',
+        to: targetPeerId,
+        payload: msg,
+        sentAt: Date.now(),
+      });
+    },
+    [publish]
+  );
+
+  const closePeerConnection = useCallback((peerId: string) => {
+    const pc = pcsRef.current.get(peerId);
+    if (pc) {
+      pc.close();
+      pcsRef.current.delete(peerId);
+    }
+    pendingIceRef.current.delete(peerId);
+  }, []);
+
+  const sendMediaOfferToPeer = useCallback(
+    async (peerId: string, stream: MediaStream) => {
+      closePeerConnection(peerId);
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      pcsRef.current.set(peerId, pc);
+
+      stream.getTracks().forEach((track) => {
+        const sender = pc.addTrack(track, stream);
+        if (track.kind === 'audio') {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+          params.encodings[0].maxBitrate = 160000;
+          sender.setParameters(params).catch(() => {});
+        }
+      });
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) {
+          publish({ kind: 'RTC_ICE', to: peerId, payload: e.candidate.toJSON() });
+        }
+      };
+
+      const offer = await pc.createOffer();
+      if (offer.sdp) offer.sdp = tuneOpusSdp(offer.sdp);
+      await pc.setLocalDescription(offer);
+
+      publish({
+        kind: 'RTC_OFFER',
+        to: peerId,
+        payload: { sdp: offer.sdp },
+      });
+    },
+    [closePeerConnection, publish]
+  );
 
   useEffect(() => {
     if (!roomCode) {
@@ -56,155 +140,246 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
       return;
     }
 
-    setStatus('waiting');
-    setErrorMsg(null);
+    let cancelled = false;
+    let brokerIndex = 0;
+    const topic = `syncwave-v3/room/${roomCode.toLowerCase()}`;
+    topicRef.current = topic;
     peersRef.current.clear();
+    setStatus('connecting');
+    setErrorMsg(null);
 
-    let room: Room;
-    try {
-      room = joinRoom(
-        {
-          appId: 'syncwave-hangout-v2',
-          rtcConfig: RTC_CONFIG,
-        },
-        `room-${roomCode.toLowerCase()}`
-      );
-    } catch (err) {
-      setStatus('error');
-      setErrorMsg(err instanceof Error ? err.message : 'Could not join P2P room');
-      return;
-    }
+    const connectBroker = (url: string) => {
+      const client = mqtt.connect(url, {
+        clientId: `sw_${selfIdRef.current}_${Math.random().toString(16).slice(2, 6)}`,
+        clean: true,
+        keepalive: 25,
+        reconnectPeriod: 2000,
+        connectTimeout: 8000,
+      });
 
-    roomRef.current = room;
+      clientRef.current = client;
 
-    const syncAction = room.makeAction<SyncMessage>('sync');
-    sendActionRef.current = (data, targetPeerId) => {
-      syncAction.send(data, targetPeerId ? { target: targetPeerId } : undefined).catch(() => {});
+      client.on('connect', () => {
+        if (cancelled) return;
+        setErrorMsg(null);
+        setStatus(peersRef.current.size > 0 ? 'connected' : 'waiting');
+        client.subscribe(topic, { qos: 0 }, (err) => {
+          if (!err && !cancelled) {
+            publish({ kind: 'HELLO', sentAt: Date.now() });
+          }
+        });
+      });
+
+      client.on('error', () => {
+        if (cancelled) return;
+        if (brokerIndex + 1 < MQTT_BROKERS.length) {
+          brokerIndex += 1;
+          client.end(true);
+          connectBroker(MQTT_BROKERS[brokerIndex]);
+        } else {
+          setStatus('error');
+          setErrorMsg('Could not reach room relay. Check your internet connection.');
+        }
+      });
+
+      client.on('message', async (_t, rawPayload) => {
+        if (cancelled) return;
+        let env: RoomEnvelope;
+        try {
+          env = JSON.parse(rawPayload.toString()) as RoomEnvelope;
+        } catch {
+          return;
+        }
+
+        if (!env.from || env.from === selfIdRef.current) return;
+        if (env.to && env.to !== selfIdRef.current) return;
+
+        // Track peer presence on any message
+        const isNewPeer = !peersRef.current.has(env.from);
+        peersRef.current.set(env.from, Date.now());
+
+        if (isNewPeer && env.kind !== 'BYE') {
+          setPeerCount(peersRef.current.size);
+          setStatus('connected');
+          onPeerConnectedRef.current?.(env.from);
+
+          if (localStreamRef.current) {
+            sendMediaOfferToPeer(env.from, localStreamRef.current).catch(() => {});
+          }
+        }
+
+        if (env.kind === 'HELLO') {
+          publish({ kind: 'HEARTBEAT', to: env.from, sentAt: env.sentAt });
+          return;
+        }
+
+        if (env.kind === 'HEARTBEAT') {
+          if (env.to === selfIdRef.current && env.sentAt) {
+            setLatencyMs(Math.max(1, Math.round((Date.now() - env.sentAt) / 2)));
+          }
+          return;
+        }
+
+        if (env.kind === 'BYE') {
+          peersRef.current.delete(env.from);
+          closePeerConnection(env.from);
+          const count = peersRef.current.size;
+          setPeerCount(count);
+          if (count === 0) {
+            setStatus('waiting');
+            setLatencyMs(null);
+            setRemoteStream(null);
+          }
+          return;
+        }
+
+        if (env.kind === 'APP' && env.payload) {
+          onMessageRef.current(env.payload as SyncMessage, env.from);
+          return;
+        }
+
+        if (env.kind === 'RTC_OFFER') {
+          const data = env.payload as { sdp?: string };
+          if (!data?.sdp) return;
+
+          closePeerConnection(env.from);
+          const pc = new RTCPeerConnection(RTC_CONFIG);
+          pcsRef.current.set(env.from, pc);
+          const assembledStream = new MediaStream();
+
+          pc.onicecandidate = (e) => {
+            if (e.candidate) {
+              publish({ kind: 'RTC_ICE', to: env.from, payload: e.candidate.toJSON() });
+            }
+          };
+
+          pc.ontrack = (e) => {
+            const stream = e.streams[0] || assembledStream;
+            if (!e.streams[0]) {
+              assembledStream.addTrack(e.track);
+            }
+            setRemoteStream(stream);
+          };
+
+          await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: data.sdp }));
+          const queued = pendingIceRef.current.get(env.from) || [];
+          for (const cand of queued) {
+            await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+          pendingIceRef.current.delete(env.from);
+
+          const answer = await pc.createAnswer();
+          if (answer.sdp) answer.sdp = tuneOpusSdp(answer.sdp);
+          await pc.setLocalDescription(answer);
+
+          publish({ kind: 'RTC_ANSWER', to: env.from, payload: { sdp: answer.sdp } });
+          return;
+        }
+
+        if (env.kind === 'RTC_ANSWER') {
+          const data = env.payload as { sdp?: string };
+          const pc = pcsRef.current.get(env.from);
+          if (pc && data?.sdp) {
+            await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: data.sdp })).catch(() => {});
+            const queued = pendingIceRef.current.get(env.from) || [];
+            for (const cand of queued) {
+              await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            }
+            pendingIceRef.current.delete(env.from);
+          }
+          return;
+        }
+
+        if (env.kind === 'RTC_ICE' && env.payload) {
+          const cand = env.payload as RTCIceCandidateInit;
+          const pc = pcsRef.current.get(env.from);
+          if (pc && pc.remoteDescription) {
+            pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          } else {
+            const list = pendingIceRef.current.get(env.from) || [];
+            list.push(cand);
+            pendingIceRef.current.set(env.from, list);
+          }
+        }
+      });
     };
 
-    syncAction.onMessage((msg, { peerId }) => {
-      if (msg.type === 'PING') {
-        syncAction.send({ type: 'PONG', sentAt: msg.sentAt }, { target: peerId }).catch(() => {});
-        return;
-      }
-      if (msg.type === 'PONG') {
-        setLatencyMs(Math.max(1, Math.round((Date.now() - msg.sentAt) / 2)));
-        return;
-      }
-      onMessageRef.current(msg, peerId);
-    });
+    connectBroker(MQTT_BROKERS[0]);
 
-    room.onPeerJoin(({ peerId }) => {
-      peersRef.current.add(peerId);
-      setPeerCount(peersRef.current.size);
-      setStatus('connected');
-      setErrorMsg(null);
-      onPeerConnectedRef.current?.(peerId);
+    const heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      publish({ kind: 'HEARTBEAT', sentAt: now });
 
-      if (localStreamRef.current) {
-        try {
-          room.addStream(localStreamRef.current, { target: peerId });
-        } catch {
-          // Stream may already be attached
+      let removed = false;
+      for (const [peerId, lastSeen] of peersRef.current.entries()) {
+        if (now - lastSeen > 15000) {
+          peersRef.current.delete(peerId);
+          closePeerConnection(peerId);
+          removed = true;
         }
       }
-    });
-
-    room.onPeerLeave(({ peerId }) => {
-      peersRef.current.delete(peerId);
-      const count = peersRef.current.size;
-      setPeerCount(count);
-      if (count === 0) {
-        setStatus('waiting');
-        setLatencyMs(null);
-        setRemoteStream(null);
+      if (removed) {
+        const count = peersRef.current.size;
+        setPeerCount(count);
+        if (count === 0) {
+          setStatus('waiting');
+          setLatencyMs(null);
+          setRemoteStream(null);
+        }
       }
-    });
+    }, 4500);
 
-    room.onPeerStream((stream) => {
-      setRemoteStream(stream);
-    });
-
-    const pingInterval = setInterval(() => {
-      if (peersRef.current.size > 0) {
-        syncAction.send({ type: 'PING', sentAt: Date.now() }).catch(() => {});
-      }
-    }, 4000);
+    const handleBeforeUnload = () => {
+      publish({ kind: 'BYE' });
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
-      clearInterval(pingInterval);
+      cancelled = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      clearInterval(heartbeatTimer);
+      publish({ kind: 'BYE' });
+
+      for (const peerId of pcsRef.current.keys()) {
+        closePeerConnection(peerId);
+      }
       if (localStreamRef.current) {
-        try {
-          room.removeStream(localStreamRef.current);
-        } catch {
-          // ignore
-        }
         localStreamRef.current.getTracks().forEach((t) => t.stop());
         localStreamRef.current = null;
       }
-      room.leave();
-      roomRef.current = null;
-      sendActionRef.current = null;
+      clientRef.current?.end(true);
+      clientRef.current = null;
+      topicRef.current = null;
       peersRef.current.clear();
       setPeerCount(0);
       setLatencyMs(null);
+      setLocalStream(null);
       setRemoteStream(null);
       setIsBroadcasting(false);
     };
-  }, [roomCode]);
+  }, [roomCode, publish, closePeerConnection, sendMediaOfferToPeer]);
 
   const startMediaStream = useCallback(
     (stream: MediaStream, label?: string) => {
-      if (localStreamRef.current === stream) {
-        return;
-      }
-      if (roomRef.current && localStreamRef.current) {
-        try {
-          roomRef.current.removeStream(localStreamRef.current);
-        } catch {
-          // ignore
-        }
+      if (localStreamRef.current === stream) return;
+      if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
       }
-
       localStreamRef.current = stream;
       setLocalStream(stream);
       setIsBroadcasting(true);
 
-      if (roomRef.current) {
-        roomRef.current.addStream(stream);
-        // Boost WebRTC audio sender bitrate to 320kbps stereo music quality
-        setTimeout(() => {
-          if (!roomRef.current) return;
-          const peers = roomRef.current.getPeers();
-          for (const info of Object.values(peers)) {
-            const pc = info.connection;
-            if (!pc) continue;
-            for (const sender of pc.getSenders()) {
-              if (sender.track?.kind === 'audio') {
-                const params = sender.getParameters();
-                if (!params.encodings || params.encodings.length === 0) {
-                  params.encodings = [{}];
-                }
-                params.encodings[0].maxBitrate = 160000;
-                sender.setParameters(params).catch(() => {});
-              }
-            }
-          }
-        }, 300);
+      for (const peerId of peersRef.current.keys()) {
+        sendMediaOfferToPeer(peerId, stream).catch(() => {});
       }
       sendMessage({ type: 'STREAM_STATUS', active: true, label });
     },
-    [sendMessage]
+    [sendMediaOfferToPeer, sendMessage]
   );
 
   const stopMediaStream = useCallback(() => {
-    if (roomRef.current && localStreamRef.current) {
-      try {
-        roomRef.current.removeStream(localStreamRef.current);
-      } catch {
-        // ignore
-      }
+    for (const peerId of pcsRef.current.keys()) {
+      closePeerConnection(peerId);
     }
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -213,7 +388,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
     setLocalStream(null);
     setIsBroadcasting(false);
     sendMessage({ type: 'STREAM_STATUS', active: false });
-  }, [sendMessage]);
+  }, [closePeerConnection, sendMessage]);
 
   return {
     status,
