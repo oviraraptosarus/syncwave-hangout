@@ -81,6 +81,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
   const [isBroadcasting, setIsBroadcasting] = useState(false);
   const [mediaTransport, setMediaTransport] = useState<MediaTransportState>('idle');
   const [relayAudioUrl, setRelayAudioUrl] = useState<string | null>(null);
+  const [activeStreamLabel, setActiveStreamLabel] = useState<string | null>(null);
 
   const selfIdRef = useRef<string>(
     typeof crypto !== 'undefined' && crypto.randomUUID
@@ -101,6 +102,21 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
   const sourceBufferRef = useRef<SourceBuffer | null>(null);
   const chunkQueueRef = useRef<Uint8Array[]>([]);
   const relayUrlRef = useRef<string | null>(null);
+
+  const pumpRelayQueue = useCallback(() => {
+    const sb = sourceBufferRef.current;
+    const ms = mediaSourceRef.current;
+    if (!sb || !ms || ms.readyState !== 'open' || sb.updating) return;
+    const next = chunkQueueRef.current.shift();
+    if (next) {
+      try {
+        sb.appendBuffer(next as unknown as BufferSource);
+      } catch {
+        // Drop malformed/stale chunk and continue pumping
+        setTimeout(pumpRelayQueue, 20);
+      }
+    }
+  }, []);
 
   const onMessageRef = useRef(onMessage);
   const onPeerConnectedRef = useRef(onPeerConnected);
@@ -196,27 +212,13 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
         const sb = ms.addSourceBuffer('audio/webm;codecs=opus');
         sourceBufferRef.current = sb;
         sb.mode = 'sequence';
-
-        const pump = () => {
-          if (!sb.updating && chunkQueueRef.current.length > 0 && ms.readyState === 'open') {
-            const next = chunkQueueRef.current.shift();
-            if (next) {
-              try {
-                sb.appendBuffer(next as unknown as BufferSource);
-              } catch {
-                // ignore transient append errors
-              }
-            }
-          }
-        };
-
-        sb.addEventListener('updateend', pump);
-        pump();
+        sb.addEventListener('updateend', pumpRelayQueue);
+        pumpRelayQueue();
       } catch {
         // ignore
       }
     });
-  }, [cleanupRelayReceiver]);
+  }, [cleanupRelayReceiver, pumpRelayQueue]);
 
   const sendMessage = useCallback(
     (msg: SyncMessage, targetPeerId?: string) => {
@@ -380,6 +382,11 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
 
           if (localStreamRef.current) {
             sendMediaOfferToPeer(env.from, localStreamRef.current).catch(() => {});
+            sendMessage({ type: 'STREAM_STATUS', active: true, label: activeStreamLabel || 'Live Stream' }, env.from);
+            if (relayRecorderRef.current) {
+              // Restart relay recorder so the newly joined peer receives chunk #0 (WebM header)
+              startRelaySender(localStreamRef.current);
+            }
           }
         }
 
@@ -412,11 +419,16 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
 
         if (env.kind === 'APP' && env.payload) {
           const msg = env.payload as SyncMessage;
-          if (msg.type === 'STREAM_STATUS' && !msg.active) {
-            setRemoteStream(null);
-            cleanupRelayReceiver();
-            closePeerConnection(env.from);
-            setMediaTransport('idle');
+          if (msg.type === 'STREAM_STATUS') {
+            if (msg.active) {
+              setActiveStreamLabel(msg.label || 'Live Stream');
+            } else {
+              setActiveStreamLabel(null);
+              setRemoteStream(null);
+              cleanupRelayReceiver();
+              closePeerConnection(env.from);
+              setMediaTransport('idle');
+            }
           }
           onMessageRef.current(msg, env.from);
           return;
@@ -437,17 +449,8 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
             initRelayReceiver();
           }
           const bytes = base64ToUint8Array(env.payload);
-          const sb = sourceBufferRef.current;
-          const ms = mediaSourceRef.current;
-          if (sb && ms && ms.readyState === 'open' && !sb.updating && chunkQueueRef.current.length === 0) {
-            try {
-              sb.appendBuffer(bytes as unknown as BufferSource);
-            } catch {
-              chunkQueueRef.current.push(bytes);
-            }
-          } else {
-            chunkQueueRef.current.push(bytes);
-          }
+          chunkQueueRef.current.push(bytes);
+          pumpRelayQueue();
           return;
         }
 
@@ -474,11 +477,18 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
           };
 
           pc.ontrack = (e) => {
-            const stream = e.streams[0] || assembledStream;
-            if (!e.streams[0]) {
+            if (!assembledStream.getTracks().some((t) => t.id === e.track.id)) {
               assembledStream.addTrack(e.track);
             }
-            setRemoteStream(stream);
+            if (e.streams[0]) {
+              for (const t of e.streams[0].getTracks()) {
+                if (!assembledStream.getTracks().some((existing) => existing.id === t.id)) {
+                  assembledStream.addTrack(t);
+                }
+              }
+            }
+            // Always pass a fresh MediaStream reference so React updates when audio+video arrive sequentially
+            setRemoteStream(new MediaStream(assembledStream.getTracks()));
           };
 
           await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: data.sdp }));
@@ -594,6 +604,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
       localStreamRef.current = stream;
       setLocalStream(stream);
       setIsBroadcasting(true);
+      setActiveStreamLabel(label || 'Live Stream');
       setMediaTransport(peersRef.current.size > 0 ? 'connecting' : 'idle');
 
       for (const peerId of peersRef.current.keys()) {
@@ -616,6 +627,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
     }
     setLocalStream(null);
     setIsBroadcasting(false);
+    setActiveStreamLabel(null);
     setMediaTransport('idle');
     sendMessage({ type: 'STREAM_STATUS', active: false });
   }, [closePeerConnection, publish, sendMessage, stopRelaySender]);
@@ -629,6 +641,7 @@ export function useSyncPeer({ roomCode, onMessage, onPeerConnected }: UseSyncPee
     remoteStream,
     relayAudioUrl,
     mediaTransport,
+    activeStreamLabel,
     isBroadcasting,
     sendMessage,
     startMediaStream,

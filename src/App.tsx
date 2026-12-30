@@ -216,6 +216,7 @@ export function App() {
     remoteStream,
     relayAudioUrl,
     mediaTransport,
+    activeStreamLabel,
     isBroadcasting,
     sendMessage,
     startMediaStream,
@@ -621,6 +622,7 @@ export function App() {
               stream={remoteStream}
               relayAudioUrl={relayAudioUrl}
               mediaTransport={mediaTransport}
+              streamLabel={activeStreamLabel}
               volumePercent={bridgeBoost}
               showVideoStage={false}
             />
@@ -713,6 +715,7 @@ export function App() {
                 remoteStream={remoteStream}
                 relayAudioUrl={relayAudioUrl}
                 mediaTransport={mediaTransport}
+                streamLabel={activeStreamLabel}
                 isBroadcasting={isBroadcasting}
                 volumeBoost={bridgeBoost}
                 onStartStream={startMediaStream}

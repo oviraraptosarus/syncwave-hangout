@@ -6,6 +6,7 @@ interface RemoteStreamPlayerProps {
   stream: MediaStream | null;
   relayAudioUrl?: string | null;
   mediaTransport?: MediaTransportState;
+  streamLabel?: string | null;
   volumePercent: number; // 0..200
   showVideoStage: boolean;
   isLocalPreview?: boolean;
@@ -15,6 +16,7 @@ export function RemoteStreamPlayer({
   stream,
   relayAudioUrl = null,
   mediaTransport = 'idle',
+  streamLabel = null,
   volumePercent,
   showVideoStage,
   isLocalPreview = false,
@@ -160,16 +162,20 @@ export function RemoteStreamPlayer({
   const statusLabel = !hasIncoming
     ? 'Waiting for incoming stream...'
     : isLocalPreview
-    ? mediaTransport === 'relay'
-      ? 'Broadcasting via Relay Audio (NAT Bypass)'
-      : mediaTransport === 'p2p'
-      ? 'Broadcasting Direct P2P (Audio + Video)'
-      : 'Broadcasting Live to Room'
-    : mediaTransport === 'relay'
-    ? 'Receiving Friend Audio (Relay Mode)'
-    : mediaTransport === 'p2p'
-    ? 'Receiving Direct P2P Stream'
-    : 'Connecting Friend Stream...';
+    ? `${streamLabel ? `Streaming: ${streamLabel}` : 'Broadcasting Live'} · ${
+        mediaTransport === 'relay'
+          ? 'Relay Mode'
+          : mediaTransport === 'p2p'
+          ? 'Direct P2P'
+          : 'Waiting for listener'
+      }`
+    : `${streamLabel ? `Listening: ${streamLabel}` : 'Friend Stream'} · ${
+        mediaTransport === 'relay'
+          ? 'Relay Audio'
+          : mediaTransport === 'p2p'
+          ? 'Direct P2P'
+          : 'Connecting...'
+      }`;
 
   return (
     <>

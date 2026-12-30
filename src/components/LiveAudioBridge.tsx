@@ -8,6 +8,7 @@ interface LiveAudioBridgeProps {
   remoteStream: MediaStream | null;
   relayAudioUrl: string | null;
   mediaTransport: MediaTransportState;
+  streamLabel: string | null;
   isBroadcasting: boolean;
   volumeBoost: number;
   onStartStream: (stream: MediaStream, label: string) => void;
@@ -19,6 +20,7 @@ export function LiveAudioBridge({
   remoteStream,
   relayAudioUrl,
   mediaTransport,
+  streamLabel,
   isBroadcasting,
   volumeBoost,
   onStartStream,
@@ -138,6 +140,7 @@ export function LiveAudioBridge({
         stream={localStream || remoteStream}
         relayAudioUrl={localStream ? null : relayAudioUrl}
         mediaTransport={mediaTransport}
+        streamLabel={streamLabel}
         volumePercent={volumeBoost}
         showVideoStage={true}
         isLocalPreview={Boolean(localStream)}
