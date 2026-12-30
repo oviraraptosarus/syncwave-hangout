@@ -181,6 +181,7 @@ export function App() {
           break;
         case 'STREAM_STATUS':
           appendSystemMsg(msg.active ? `Live stream started (${msg.label || 'Audio'})` : 'Live stream ended');
+          setMode(msg.active ? 'bridge' : 'sync');
           break;
       }
     },
