@@ -214,13 +214,16 @@ export function App() {
     peerCount,
     localStream,
     remoteStream,
-    relayAudioUrl,
+    relayActive,
+    relayBlocked,
     mediaTransport,
     activeStreamLabel,
     isBroadcasting,
     sendMessage,
     startMediaStream,
     stopMediaStream,
+    unlockRelayAudio,
+    setRelayVolume,
   } = useSyncPeer({
     roomCode,
     onMessage: handlePeerMessage,
@@ -620,11 +623,14 @@ export function App() {
           {mode !== 'bridge' && (
             <RemoteStreamPlayer
               stream={remoteStream}
-              relayAudioUrl={relayAudioUrl}
+              relayActive={relayActive}
+              relayBlocked={relayBlocked}
               mediaTransport={mediaTransport}
               streamLabel={activeStreamLabel}
               volumePercent={bridgeBoost}
               showVideoStage={false}
+              onUnlockRelay={unlockRelayAudio}
+              onRelayVolumeChange={setRelayVolume}
             />
           )}
 
@@ -713,13 +719,16 @@ export function App() {
               <LiveAudioBridge
                 localStream={localStream}
                 remoteStream={remoteStream}
-                relayAudioUrl={relayAudioUrl}
+                relayActive={relayActive}
+                relayBlocked={relayBlocked}
                 mediaTransport={mediaTransport}
                 streamLabel={activeStreamLabel}
                 isBroadcasting={isBroadcasting}
                 volumeBoost={bridgeBoost}
                 onStartStream={startMediaStream}
                 onStopStream={stopMediaStream}
+                onUnlockRelay={unlockRelayAudio}
+                onRelayVolumeChange={setRelayVolume}
               />
               <div className="glass-panel flex items-center justify-between rounded-2xl px-4 py-3">
                 <span className="flex items-center gap-2 text-xs font-medium text-zinc-300">

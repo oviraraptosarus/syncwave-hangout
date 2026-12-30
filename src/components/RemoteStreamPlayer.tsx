@@ -4,55 +4,49 @@ import type { MediaTransportState } from '../hooks/useSyncPeer';
 
 interface RemoteStreamPlayerProps {
   stream: MediaStream | null;
-  relayAudioUrl?: string | null;
+  relayActive?: boolean;
+  relayBlocked?: boolean;
   mediaTransport?: MediaTransportState;
   streamLabel?: string | null;
   volumePercent: number; // 0..200
   showVideoStage: boolean;
   isLocalPreview?: boolean;
+  onUnlockRelay?: () => void;
+  onRelayVolumeChange?: (vol0to2: number) => void;
 }
 
 export function RemoteStreamPlayer({
   stream,
-  relayAudioUrl = null,
+  relayActive = false,
+  relayBlocked = false,
   mediaTransport = 'idle',
   streamLabel = null,
   volumePercent,
   showVideoStage,
   isLocalPreview = false,
+  onUnlockRelay,
+  onRelayVolumeChange,
 }: RemoteStreamPlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const relayAudioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<AudioContext | null>(null);
 
-  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [webrtcBlocked, setWebrtcBlocked] = useState(false);
   const [hasVideo, setHasVideo] = useState(false);
 
-  // Play WSS Audio Relay fallback when WebRTC direct P2P is blocked by NAT
+  // Sync PCM relay volume
   useEffect(() => {
-    const el = relayAudioRef.current;
-    if (!el || isLocalPreview) return;
-    if (!relayAudioUrl) {
-      el.pause();
-      el.removeAttribute('src');
-      el.load();
-      return;
+    if (!isLocalPreview && onRelayVolumeChange) {
+      onRelayVolumeChange(Math.min(2, Math.max(0, volumePercent / 100)));
     }
+  }, [volumePercent, isLocalPreview, onRelayVolumeChange]);
 
-    el.src = relayAudioUrl;
-    el.volume = Math.min(1, Math.max(0, volumePercent / 100));
-    el.play().catch(() => {
-      setAutoplayBlocked(true);
-    });
-  }, [relayAudioUrl, isLocalPreview]);
-
-  // Play direct WebRTC stream (muted when relay fallback is active so it doesn't double-play)
+  // Play direct WebRTC stream (muted when PCM relay is active so it never double-plays)
   useEffect(() => {
     if (!stream) {
       setHasVideo(false);
-      if (!relayAudioUrl) setAutoplayBlocked(false);
+      setWebrtcBlocked(false);
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.srcObject = null;
@@ -79,13 +73,17 @@ export function RemoteStreamPlayer({
     stream.addEventListener('addtrack', syncVideoElement);
 
     const audioEl = audioRef.current;
-    if (!isLocalPreview && audioEl && stream.getAudioTracks().length > 0) {
+    if (!isLocalPreview && audioEl && stream.getAudioTracks().length > 0 && !relayActive) {
       audioEl.srcObject = stream;
-      audioEl.muted = Boolean(relayAudioUrl);
+      audioEl.muted = false;
       audioEl.volume = Math.min(1, Math.max(0, volumePercent / 100));
-      audioEl.play().catch(() => {
-        setAutoplayBlocked(true);
+      audioEl.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          setWebrtcBlocked(true);
+        }
       });
+    } else if (audioEl && relayActive) {
+      audioEl.muted = true;
     }
 
     let animId = 0;
@@ -132,32 +130,29 @@ export function RemoteStreamPlayer({
         videoRef.current.srcObject = null;
       }
     };
-  }, [stream, isLocalPreview, relayAudioUrl]);
+  }, [stream, isLocalPreview, relayActive]);
 
   useEffect(() => {
-    if (isLocalPreview) return;
-    const vol = Math.min(1, Math.max(0, volumePercent / 100));
-    if (audioRef.current) audioRef.current.volume = vol;
-    if (relayAudioRef.current) relayAudioRef.current.volume = vol;
+    if (isLocalPreview || !audioRef.current) return;
+    audioRef.current.volume = Math.min(1, Math.max(0, volumePercent / 100));
   }, [volumePercent, isLocalPreview]);
 
   const handleUnlockAudio = async () => {
-    setAutoplayBlocked(false);
+    setWebrtcBlocked(false);
+    if (onUnlockRelay) await onUnlockRelay();
     if (ctxRef.current?.state === 'suspended') {
       await ctxRef.current.resume().catch(() => {});
     }
-    if (audioRef.current && audioRef.current.srcObject) {
+    if (audioRef.current && audioRef.current.srcObject && !relayActive) {
       await audioRef.current.play().catch(() => {});
-    }
-    if (relayAudioRef.current && relayAudioRef.current.src) {
-      await relayAudioRef.current.play().catch(() => {});
     }
     if (videoRef.current) {
       await videoRef.current.play().catch(() => {});
     }
   };
 
-  const hasIncoming = Boolean(stream || relayAudioUrl);
+  const hasIncoming = Boolean(stream || relayActive);
+  const showUnmuteBtn = !isLocalPreview && hasIncoming && (webrtcBlocked || relayBlocked);
 
   const statusLabel = !hasIncoming
     ? 'Waiting for incoming stream...'
@@ -180,9 +175,8 @@ export function RemoteStreamPlayer({
   return (
     <>
       <audio ref={audioRef} autoPlay playsInline className="hidden" />
-      <audio ref={relayAudioRef} autoPlay playsInline className="hidden" />
 
-      {autoplayBlocked && hasIncoming && !isLocalPreview && (
+      {showUnmuteBtn && (
         <button
           onClick={handleUnlockAudio}
           className="flex w-full items-center justify-center gap-2 rounded-2xl cta-violet px-4 py-3 text-sm font-semibold text-white transition"

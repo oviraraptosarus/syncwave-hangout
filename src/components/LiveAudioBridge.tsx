@@ -6,25 +6,31 @@ import { RemoteStreamPlayer } from './RemoteStreamPlayer';
 interface LiveAudioBridgeProps {
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
-  relayAudioUrl: string | null;
+  relayActive: boolean;
+  relayBlocked: boolean;
   mediaTransport: MediaTransportState;
   streamLabel: string | null;
   isBroadcasting: boolean;
   volumeBoost: number;
   onStartStream: (stream: MediaStream, label: string) => void;
   onStopStream: () => void;
+  onUnlockRelay: () => void;
+  onRelayVolumeChange: (vol0to2: number) => void;
 }
 
 export function LiveAudioBridge({
   localStream,
   remoteStream,
-  relayAudioUrl,
+  relayActive,
+  relayBlocked,
   mediaTransport,
   streamLabel,
   isBroadcasting,
   volumeBoost,
   onStartStream,
   onStopStream,
+  onUnlockRelay,
+  onRelayVolumeChange,
 }: LiveAudioBridgeProps) {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
@@ -138,12 +144,15 @@ export function LiveAudioBridge({
       {/* Incoming Video + Audio Visualizer (or Local Host Broadcast Preview) */}
       <RemoteStreamPlayer
         stream={localStream || remoteStream}
-        relayAudioUrl={localStream ? null : relayAudioUrl}
+        relayActive={localStream ? false : relayActive}
+        relayBlocked={localStream ? false : relayBlocked}
         mediaTransport={mediaTransport}
         streamLabel={streamLabel}
         volumePercent={volumeBoost}
         showVideoStage={true}
         isLocalPreview={Boolean(localStream)}
+        onUnlockRelay={onUnlockRelay}
+        onRelayVolumeChange={onRelayVolumeChange}
       />
 
       {/* Compact Extension / Advanced Bar */}
